@@ -341,7 +341,12 @@ function buildSentences(book) {
 }
 
 // ================================================================== voices
-const NATURAL = [["af_heart", "Heart"], ["af_bella", "Bella"], ["am_michael", "Michael"], ["bf_emma", "Emma"], ["bm_george", "George"]];
+// Microsoft Edge "Read aloud" voices, fetched one sentence at a time through /api/tts (same list as tts.py).
+const VOICES = [["en-US-AvaNeural", "Ava", "US"], ["en-US-AndrewNeural", "Andrew", "US"], ["en-US-EmmaNeural", "Emma", "US"],
+  ["en-US-BrianNeural", "Brian", "US"], ["en-GB-SoniaNeural", "Sonia", "UK"], ["en-GB-RyanNeural", "Ryan", "UK"],
+  ["en-IN-NeerjaNeural", "Neerja", "India"], ["en-IN-PrabhatNeural", "Prabhat", "India"]];
+const DEFAULT_VOICE = VOICES[0][0];
+const savedVoice = () => { const v = store.get("mvoice", DEFAULT_VOICE); return VOICES.some((x) => x[0] === v) ? v : DEFAULT_VOICE; };
 const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const words = (s) => s.split(/\s+/).length;
 
@@ -358,7 +363,7 @@ class SystemEngine {
   }
   speak(i, sents, rate) {
     return new Promise((resolve, reject) => {
-      if (!this.available) return reject(new Error("This browser has no built-in voices. Choose a natural voice."));
+      if (!this.available) return reject(new Error("This browser has no built-in voices. Choose a Microsoft voice."));
       if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(sents[i].t);
       this.u = u;   // keep a reference: Chrome drops the end event of garbage-collected utterances
@@ -380,62 +385,63 @@ class SystemEngine {
   stop() { clearInterval(this.watch); if (this.available) speechSynthesis.cancel(); }
 }
 
-// Natural voice: Kokoro running in a worker. Each sentence becomes its own short audio clip, so the
-// text on screen changes exactly when the voice moves on. The next few sentences are made ahead.
-class NaturalEngine {
+// Microsoft voices: the server fetches each sentence's audio. Every sentence is its own short clip, so
+// the text on screen changes exactly when the voice moves on. The next few sentences are fetched ahead.
+const cancelled = () => Object.assign(new Error("stopped"), { cancelled: true });
+class MicrosoftEngine {
   constructor(onStatus) {
-    this.onStatus = onStatus; this.voice = store.get("voice", "af_heart"); this.cache = new Map(); this.ready = false;
+    this.onStatus = onStatus; this.voice = savedVoice(); this.cache = new Map();
     this.audio = new Audio(); this.audio.preservesPitch = true;
-    this.worker = new Worker("/tts-worker.js", { type: "module" });
-    this.worker.onmessage = (e) => this.message(e.data);
-    this.worker.onerror = (e) => this.fail(new Error(e.message || "The natural voice could not start."));
   }
   get canPause() { return true; }
-  message(m) {
-    if (m.type === "progress") this.onStatus(`Loading the natural voice, ${Math.round(m.value * 100)}% (one-time download)`);
-    else if (m.type === "ready") { this.ready = true; this.onStatus(""); }
-    else if (m.type === "audio") {
-      const i = +m.id, url = URL.createObjectURL(m.blob), c = this.cache.get(i);
-      if (c && !c.url) { c.url = url; c.resolve(url); } else if (!c) this.cache.set(i, { url, p: Promise.resolve(url) }); else URL.revokeObjectURL(url);
-    } else if (m.type === "error") {
-      if (m.id == null) return this.fail(new Error(m.message));
-      const c = this.cache.get(+m.id); if (c && !c.url) c.reject(new Error(m.message));
-    }
-  }
-  fail(err) { for (const c of this.cache.values()) if (!c.url) c.reject(err); this.failed = err; this.onStatus(""); }
   request(i, sents) {
     if (i >= sents.length || this.cache.has(i)) return;
-    const c = {}; c.p = new Promise((res, rej) => { c.resolve = res; c.reject = rej; }); c.p.catch(() => {});
+    const ctl = new AbortController(), c = { ctl };
+    c.p = fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, signal: ctl.signal,
+      body: JSON.stringify({ text: sents[i].t.slice(0, 1000), voice: this.voice }) })
+      .then(async (r) => {
+        if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || `Voice error ${r.status}`); }
+        return (c.url = URL.createObjectURL(await r.blob()));
+      });
+    c.p.catch(() => { if (this.cache.get(i) === c) this.cache.delete(i); });   // a failed clip can be asked for again
     this.cache.set(i, c);
-    this.worker.postMessage({ type: "say", id: String(i), text: sents[i].t, voice: this.voice });
+  }
+  async clip(i, sents) {
+    for (let k = i; k < i + 4; k++) this.request(k, sents);
+    try { return await this.cache.get(i).p; }
+    catch (e) {
+      if (e.name === "AbortError") throw cancelled();
+      this.cache.delete(i); this.request(i, sents);   // one more try before giving up
+      return await this.cache.get(i).p.catch((e2) => { throw e2.name === "AbortError" ? cancelled() : e2; });
+    }
   }
   async speak(i, sents, rate) {
-    if (this.failed) throw this.failed;
-    if (!this.ready) this.onStatus("Loading the natural voice…");
-    for (let k = i; k < i + 4; k++) this.request(k, sents);
     for (const [k, c] of this.cache) if ((k < i - 1 || k > i + 8) && c.url) { URL.revokeObjectURL(c.url); this.cache.delete(k); }
-    const url = await this.cache.get(i).p;
+    const slow = setTimeout(() => this.onStatus("Preparing the voice…"), 700);
+    let url;
+    try { url = await this.clip(i, sents); } finally { clearTimeout(slow); }
+    this.onStatus("");
     const a = this.audio, token = (this.token = Symbol());
     a.src = url; a.playbackRate = rate;
     await new Promise((resolve, reject) => {
-      this.cancel = () => reject(Object.assign(new Error("stopped"), { cancelled: true }));
+      this.cancel = () => reject(cancelled());
       a.onended = () => resolve();
-      a.onerror = () => reject(new Error("audio error"));
+      a.onerror = () => reject(new Error("This clip could not be played."));
       a.play().catch(reject);
     });
-    if (token !== this.token) throw Object.assign(new Error("stopped"), { cancelled: true });
+    if (token !== this.token) throw cancelled();
   }
   setRate(r) { this.audio.playbackRate = r; }
   pause() { this.audio.pause(); }
   resume() { return this.audio.play(); }
   stop() {
     this.token = null; this.audio.pause(); this.cancel?.(); this.cancel = null;
-    this.worker.postMessage({ type: "clear" });
-    for (const [k, c] of this.cache) if (!c.url) { c.reject(Object.assign(new Error("stopped"), { cancelled: true })); this.cache.delete(k); }
+    for (const [k, c] of this.cache) if (!c.url) { c.ctl.abort(); this.cache.delete(k); }
   }
-  setVoice(v) { this.voice = v; store.set("voice", v); this.stop(); for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); this.cache.clear(); }
+  setVoice(v) { this.voice = v; store.set("mvoice", v); this.stop(); this.clear(); }
+  clear() { for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); this.cache.clear(); }
   unlock() { this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
-  destroy() { this.stop(); this.worker.terminate(); for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); }
+  destroy() { this.stop(); this.clear(); }
 }
 const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
@@ -464,7 +470,7 @@ class Player {
     this.after = new Array(this.n + 1).fill(0);   // words from sentence i to the end
     for (let k = this.n - 1; k >= 0; k--) this.after[k] = this.after[k + 1] + words(this.sents[k].t);
     this.rate = store.get("rate", 1);
-    this.engineName = store.get("engine", mobile ? "system" : "natural");
+    this.engineName = store.get("engine", "microsoft") === "system" ? "system" : "microsoft";
     this.playing = false; this.run = 0; this.lastSave = 0;
     this.i = this.startAt();
     document.title = book.title;
@@ -509,8 +515,7 @@ class Player {
     if (!this.n) this.el.now.textContent = "This book has no readable text.";
   }
   labelVoice() {
-    const v = store.get("voice", "af_heart");
-    this.el.voice.textContent = this.engineName === "natural" ? (NATURAL.find((x) => x[0] === v) || NATURAL[0])[1] : "Device";
+    this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === savedVoice())[1] : "Device";
   }
   status(t) { if (this.el) this.el.status.textContent = t || ""; }
   show(i, animate = true) {
@@ -527,9 +532,9 @@ class Player {
     left.textContent = `${hours(this.after[i], this.rate)} left`;
   }
   engine() {
-    if (this.engineName === "natural") {
-      if (!this.natural) this.natural = new NaturalEngine((t) => this.status(t));
-      return this.natural;
+    if (this.engineName === "microsoft") {
+      if (!this.ms) this.ms = new MicrosoftEngine((t) => this.status(t));
+      return this.ms;
     }
     return (this.system ||= new SystemEngine());
   }
@@ -541,10 +546,10 @@ class Player {
       try { await eng.speak(this.i, this.sents, this.rate); }
       catch (e) {
         if (run !== this.run || e.cancelled) return;
-        if (eng === this.natural) {    // the natural voice could not load: carry on with the device voice
-          this.natural.destroy(); this.natural = null;
+        if (eng === this.ms) {    // the Microsoft voice is not answering: carry on with the device voice
+          this.ms.destroy(); this.ms = null;
           this.engineName = "system"; this.labelVoice();
-          this.status("The natural voice couldn't load here, so the device voice is reading.");
+          this.status("The Microsoft voice isn't answering right now, so the device voice is reading.");
           return this.loop();
         }
         this.status(e.message); this.setPlaying(false); return;
@@ -586,7 +591,7 @@ class Player {
   seek(i, keepPlaying = this.playing) {
     this.i = Math.min(Math.max(0, i), this.n - 1);
     this.paused = null; this.run++;
-    this.natural?.stop(); this.system?.stop();
+    this.ms?.stop(); this.system?.stop();
     this.status("");
     this.show(this.i);
     this.save(true);
@@ -601,23 +606,23 @@ class Player {
     this.rate = SPEEDS[(SPEEDS.indexOf(this.rate) + 1) % SPEEDS.length] || 1;
     store.set("rate", this.rate);
     this.el.speed.textContent = `${this.rate}×`;
-    this.natural?.setRate(this.rate);
+    this.ms?.setRate(this.rate);
     this.show(this.i, false);
   }
   menu() {
     const m = this.el.menu;
     if (!m.hidden) { m.hidden = true; return; }
-    const v = store.get("voice", "af_heart");
-    m.innerHTML = `<p class="mh">Natural voices</p>${NATURAL.map(([id, name]) => `<button data-v="${id}" class="${this.engineName === "natural" && v === id ? "on" : ""}">${name}</button>`).join("")}
+    const v = savedVoice();
+    m.innerHTML = `<p class="mh">Microsoft voices</p>${VOICES.map(([id, name, accent]) => `<button data-v="${id}" class="${this.engineName === "microsoft" && v === id ? "on" : ""}">${name} <span>${accent}</span></button>`).join("")}
       <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>`;
     m.hidden = false;
   }
   chooseVoice(v) {
     this.el.menu.hidden = true;
     const was = this.playing;
-    this.run++; this.paused = null; this.natural?.stop(); this.system?.stop();
+    this.run++; this.paused = null; this.ms?.stop(); this.system?.stop();
     if (v === "system") this.engineName = "system";
-    else { this.engineName = "natural"; this.engine().setVoice(v); }
+    else { this.engineName = "microsoft"; this.engine().setVoice(v); }
     store.set("engine", this.engineName);
     this.labelVoice(); this.status("");
     if (was) this.play(); else this.setPlaying(false);
@@ -682,7 +687,7 @@ class Player {
   close() {
     this.save(true);
     this.run++; this.playing = false;
-    this.natural?.destroy(); this.system?.stop();
+    this.ms?.destroy(); this.system?.stop();
     if (this.lock) this.lock.release();
     clearTimeout(this.idleT);
     removeEventListener("keydown", this.onKey);

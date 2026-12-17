@@ -16,7 +16,7 @@ if os.environ.get("TEST_DATABASE_URL"):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bookmaster import db, ingest  # noqa: E402
+from bookmaster import db, ingest, tts  # noqa: E402
 
 if os.environ.get("DATABASE_URL"):  # start from empty tables
     _c = db.connect()
@@ -150,13 +150,11 @@ def test_strip_running_keeps_body_text():
     assert ingest.strip_running(["Short book\nhello."]) == ["Short book\nhello."]   # too few pages to judge
 
 
-def test_static_player_and_isolation_headers():
+def test_static_player():
     r = client.get("/")
     assert r.status_code == 200 and '<div id="app">' in r.text
-    assert r.headers["cross-origin-opener-policy"] == "same-origin"
-    assert r.headers["cross-origin-embedder-policy"] == "credentialless"
     assert r.headers["cache-control"] == "no-cache" and client.get("/app.js").headers["cache-control"] == "no-cache"
-    for f in ("/app.js", "/style.css", "/tts-worker.js", "/vendor/kokoro.web.js", "/vendor/pdf.min.mjs"):
+    for f in ("/app.js", "/style.css", "/vendor/pdf.min.mjs"):
         assert client.get(f).status_code == 200, f
     # the old study features are gone
     assert client.get("/api/settings").status_code in (404, 405)
@@ -176,3 +174,39 @@ def test_hosted_without_password_stays_closed(monkeypatch):
     monkeypatch.setenv("VERCEL", "1")
     r = client.get("/api/books")
     assert r.status_code == 503 and "APP_PASSWORD" in r.json()["detail"]
+
+
+def test_tts_returns_audio(monkeypatch):
+    calls = []
+
+    async def fake(text, voice):
+        calls.append((text, voice))
+        return b"ID3fake-mp3"
+    monkeypatch.setattr(tts, "synthesize", fake)
+    r = client.post("/api/tts", json={"text": "It is what they say it is.", "voice": "en-GB-SoniaNeural"})
+    assert r.status_code == 200 and r.content == b"ID3fake-mp3"
+    assert r.headers["content-type"] == "audio/mpeg" and "private" in r.headers["cache-control"]
+    assert calls == [("It is what they say it is.", "en-GB-SoniaNeural")]
+    assert client.post("/api/tts", json={"text": "Hi."}).status_code == 200          # default voice
+    assert calls[-1][1] == tts.DEFAULT_VOICE
+    assert client.post("/api/tts", json={"text": "Hi.", "voice": "evil"}).status_code == 400
+    assert client.post("/api/tts", json={"text": "x" * 1001}).status_code == 422
+    assert client.post("/api/tts", json={"text": ""}).status_code == 422
+
+
+def test_tts_failure_is_reported(monkeypatch):
+    async def down(text, voice):
+        raise tts.TTSError("The Microsoft voice is not answering right now (ClientConnectorError).")
+    monkeypatch.setattr(tts, "synthesize", down)
+    r = client.post("/api/tts", json={"text": "Hello."})
+    assert r.status_code == 502 and "not answering" in r.json()["detail"]
+
+
+def test_voice_lists_match():
+    """The player (app.js) and the server (tts.py) must offer the same voices."""
+    import re
+    from pathlib import Path
+    js = (Path(__file__).parent.parent / "bookmaster/static/app.js").read_text()
+    in_js = re.findall(r'\["(en-[A-Z]{2}-\w+Neural)"', js)
+    assert in_js == list(tts.VOICES) and in_js[0] == tts.DEFAULT_VOICE
+    assert client.get("/api/voices").json()["default"] == tts.DEFAULT_VOICE

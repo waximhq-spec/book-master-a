@@ -3,7 +3,7 @@
     python tests/browser_check.py          # starts its own server on a temp database
 
 Checks: PDF, EPUB 3 and EPUB 2 upload in the browser; text follows the voice sentence by sentence
-(device voice and natural voice, both with test doubles so no network or audio hardware is needed);
+(device voice and Microsoft voice, both with test doubles so no network or audio hardware is needed);
 pause/resume, seek, speed, saved position; desktop and phone screenshots in tests/shots/.
 """
 
@@ -98,43 +98,32 @@ FAKE_SPEECH = """
 })();
 """
 
-# A stand-in for the Kokoro worker: answers each sentence with a short silent WAV after a delay.
-FAKE_WORKER = """
-(() => {
-  window.__made = [];
-  const Real = window.Worker;
-  function wav(ms) {
-    const n = Math.round(24 * ms), b = new ArrayBuffer(44 + n * 2), v = new DataView(b), s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-    s(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); s(8, 'WAVE'); s(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-    v.setUint32(24, 24000, true); v.setUint32(28, 48000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); s(36, 'data'); v.setUint32(40, n * 2, true);
-    return new Blob([b], { type: 'audio/wav' });
-  }
-  window.Worker = function (url, opts) {
-    if (!String(url).includes('tts-worker')) return new Real(url, opts);
-    const w = { onmessage: null, onerror: null, q: [] };
-    w.postMessage = (m) => {
-      if (m.type === 'clear') { w.q = []; return; }
-      if (m.type !== 'say') return;
-      w.q.push(m);
-      setTimeout(() => {
-        if (!w.q.includes(m)) return;
-        w.q = w.q.filter((x) => x !== m);
-        window.__made.push(m.text);
-        w.onmessage({ data: { type: 'audio', id: m.id, blob: wav(40 * m.text.split(' ').length) } });
-      }, 30);
-    };
-    w.terminate = () => {};
-    setTimeout(() => w.onmessage({ data: { type: 'ready' } }), 10);
-    return w;
-  };
-  // record what the screen shows whenever a clip starts playing
-  window.__played = [];
-  const play = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function () {
-    if (!this.src.startsWith('data:')) window.__played.push(document.querySelector('#now')?.textContent);
-    return play.call(this);
-  };
-})();
+# A stand-in for the Microsoft voice: /api/tts answers with a short silent WAV (40 ms per word).
+def silent_wav(words):
+    import struct
+    n = 24 * 40 * words
+    return (b"RIFF" + struct.pack("<I", 36 + n * 2) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+            + b"data" + struct.pack("<I", n * 2) + b"\0" * (n * 2))
+
+
+def fake_voice(route, made, fail=False):
+    import json as _json
+    body = _json.loads(route.request.post_data)
+    if fail:
+        return route.fulfill(status=502, content_type="application/json", body='{"detail": "not answering"}')
+    made.append(body)
+    time.sleep(0.03)
+    route.fulfill(status=200, content_type="audio/wav", body=silent_wav(len(body["text"].split())))
+
+
+# record what the screen shows whenever a clip starts playing
+RECORD_PLAY = """
+window.__played = [];
+const _play = HTMLMediaElement.prototype.play;
+HTMLMediaElement.prototype.play = function () {
+  if (!this.src.startsWith('data:')) window.__played.push(document.querySelector('#now')?.textContent);
+  return _play.call(this);
+};
 """
 
 
@@ -253,26 +242,27 @@ def main():
             page.wait_for_timeout(700)
             page.screenshot(path=str(SHOTS / "reader-pdf.png"))
 
-            # ---- natural voice (Kokoro) with a stand-in worker
+            # ---- Microsoft voice, with a stand-in for the voice service
+            made = []
             ctx2 = br.new_context(viewport={"width": 1280, "height": 800})
-            ctx2.add_init_script(FAKE_WORKER)
-            ctx2.add_init_script("localStorage.setItem('engine', JSON.stringify('natural'))")
+            ctx2.add_init_script(RECORD_PLAY)
+            ctx2.route("**/api/tts", lambda route: fake_voice(route, made))
             p2 = ctx2.new_page()
             p2.on("pageerror", lambda e: errors.append(str(e)))
             p2.goto(base + "/")
             p2.wait_for_selector(".books li a")
             p2.click("text=Zag Test EPUB3")
             p2.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
-            check(p2.text_content("#voice") == "Heart", "natural voice selected (Heart)")
+            check(p2.text_content("#voice") == "Ava", "Microsoft voice is the default everywhere (Ava)")
             p2.evaluate("player.seek(0, false)")   # the short sample book would otherwise end mid-test
             p2.click("#play")
             p2.wait_for_function("window.__played.length >= 6", timeout=20000)
             played = p2.evaluate("window.__played")
-            made = p2.evaluate("window.__made")
-            check(played == made[: len(played)], "natural voice: each clip starts with its own sentence on screen")
-            check(len(made) > len(played), "next sentences are prepared ahead")
+            texts = [m["text"] for m in made]
+            check(played == texts[: len(played)], "Microsoft voice: each clip starts with its own sentence on screen")
+            check(len(texts) > len(played), "next sentences are fetched ahead")
+            check(all(m["voice"] == "en-US-AvaNeural" for m in made), "requests use the chosen voice")
             p2.click("#play")
-            check(p2.evaluate("document.querySelector('audio') === null"), "no stray audio elements in the page")
             t = p2.text_content("#now")
             p2.wait_for_timeout(400)
             check(p2.text_content("#now") == t, "pause holds the sentence")
@@ -283,22 +273,26 @@ def main():
             p2.wait_for_selector("#menu:not([hidden])")
             p2.wait_for_timeout(700)
             p2.screenshot(path=str(SHOTS / "voice-menu.png"))
-            p2.click("[data-v=am_michael]")
-            check(p2.text_content("#voice") == "Michael", "voice switch")
+            n_before = len(made)
+            p2.click("[data-v=en-GB-RyanNeural]")
+            check(p2.text_content("#voice") == "Ryan", "voice switch")
+            p2.wait_for_function(f"window.__played.length >= {len(played) + 2}", timeout=10000)
+            check(all(m["voice"] == "en-GB-RyanNeural" for m in made[n_before:]), "new voice used straight away")
+            p2.click("#play")
 
-            # ---- natural voice that cannot load falls back to the device voice
+            # ---- Microsoft voice down: the device voice takes over
             ctx3 = br.new_context(viewport={"width": 1280, "height": 800})
             ctx3.add_init_script(FAKE_SPEECH)
-            ctx3.add_init_script("localStorage.setItem('engine', JSON.stringify('natural'))")
+            ctx3.route("**/api/tts", lambda route: fake_voice(route, [], fail=True))
             p3 = ctx3.new_page()
             p3.goto(base + "/")
             p3.wait_for_selector(".books li a")
             p3.click("text=Zag Test EPUB3")
             p3.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
             p3.click("#play")
-            p3.wait_for_function("window.__spoken.length >= 2", timeout=60000)
-            check(p3.text_content("#voice") == "Device" and "couldn't load" in p3.text_content("#status"),
-                  f"natural voice unavailable -> device voice reads ({p3.text_content('#status')!r})")
+            p3.wait_for_function("window.__spoken.length >= 2", timeout=20000)
+            check(p3.text_content("#voice") == "Device" and "isn't answering" in p3.text_content("#status"),
+                  f"Microsoft voice down -> device voice reads ({p3.text_content('#status')!r})")
 
             # ---- phone
             ph = br.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
@@ -311,7 +305,7 @@ def main():
             pp.screenshot(path=str(SHOTS / "library-phone.png"))
             pp.click("text=Zag Test EPUB3")
             pp.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
-            check(pp.text_content("#voice") == "Device", "phones start with the device voice")
+            check(pp.text_content("#voice") == "Ava", "phones also start with the Microsoft voice")
             pp.keyboard.press("ArrowRight")
             pp.keyboard.press("ArrowRight")
             pp.keyboard.press("ArrowRight")

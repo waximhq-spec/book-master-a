@@ -1,7 +1,8 @@
 """Book Master: a minimal audiobook reader. FastAPI JSON API + the single-page player in static/.
 
-The server only stores books (text, chapters) and where you stopped listening. Reading the file
-and narrating it both happen in the browser, so there is no text-to-speech cost on the server.
+The server stores books (text, chapters) and where you stopped listening, and fetches the narration
+for one sentence at a time from Microsoft's Edge "Read aloud" voices (free, no key; see tts.py).
+The file itself is read in the browser.
 """
 
 from __future__ import annotations
@@ -14,11 +15,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, ingest
+from . import db, ingest, tts
 
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="Book Master")
@@ -53,9 +54,6 @@ async def gate(request: Request, call_next):
             return JSONResponse({"detail": "Password required"}, status_code=401,
                                 headers={"WWW-Authenticate": 'Basic realm="Book Master", charset="UTF-8"'})
     response = await call_next(request)
-    # Cross-origin isolation lets the natural voice use several CPU threads (browsers that support it).
-    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-    response.headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
     # Pages and scripts are re-checked on every visit, so a new version shows up straight away.
     if not request.url.path.startswith(("/api/", "/vendor/")):
         response.headers["Cache-Control"] = "no-cache"
@@ -143,6 +141,30 @@ def delete(book_id: int):
         get_book(c, book_id)
         db.delete_book(c, book_id)
         return {"ok": True}
+
+
+# ---------------------------------------------------------------- narration
+
+class SpeakReq(BaseModel):
+    text: str = Field(min_length=1, max_length=tts.MAX_CHARS)
+    voice: str = Field(default=tts.DEFAULT_VOICE, max_length=80)
+
+
+@app.post("/api/tts")
+async def speak(req: SpeakReq):
+    """MP3 audio of one sentence. The browser asks a few sentences ahead and keeps the clips."""
+    if req.voice not in tts.VOICES:
+        raise HTTPException(400, "unknown voice")
+    try:
+        audio = await tts.synthesize(req.text, req.voice)
+    except tts.TTSError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=604800"})
+
+
+@app.get("/api/voices")
+def voices():
+    return {"default": tts.DEFAULT_VOICE, "voices": [{"id": k, **v} for k, v in tts.VOICES.items()]}
 
 
 # ---------------------------------------------------------------- adding a book (read in the browser)
