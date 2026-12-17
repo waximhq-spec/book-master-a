@@ -42,6 +42,10 @@ class PolishError(RuntimeError):
     pass
 
 
+class Declined(PolishError):
+    """Gemini would not return the text (for example its recitation filter). Not worth retrying."""
+
+
 class RateLimited(PolishError):
     def __init__(self, wait: float):
         super().__init__("Gemini asked to slow down")
@@ -140,9 +144,15 @@ def ask_gemini(key: str, model: str, text: str, strict: bool = False) -> str:
     except (urllib.error.URLError, TimeoutError) as exc:
         raise PolishError(f"Gemini could not be reached ({exc})") from exc
     try:
-        return data["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError) as exc:
+        choice = data["choices"][0]
+        content = choice["message"].get("content") or ""
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise PolishError("Gemini returned an unexpected answer") from exc
+    reason = str(choice.get("finish_reason") or "").lower()
+    if not content.strip() or reason in ("recitation", "content_filter", "safety"):
+        # Gemini declined, usually because it won't repeat a well-known copyrighted text word for word
+        raise Declined(reason or "empty answer")
+    return content
 
 
 def _meta(con, book_id: int) -> dict:
@@ -196,9 +206,12 @@ def step(con, book_id: int) -> dict:
         if kept_share >= 0.9 and own_share >= 0.97:
             kept, reason = 0, None
         else:
-            kept, reason = 1, f"changed words: kept {kept_share:.0%} of the original, {1 - own_share:.0%} new"
+            said = re.sub(r"\s+", " ", cleaned)[:160]
+            kept, reason = 1, f"changed words: kept {kept_share:.0%} of the original, {1 - own_share:.0%} new. Gemini said: {said}"
     except RateLimited:
         raise
+    except Declined as exc:
+        kept, reason = 1, f"declined by Gemini ({exc})"
     except PolishError as exc:
         kept, reason = 2, f"error: {exc}"[:500]
         result = {"wait": 15 if tries < MAX_TRIES else 0}

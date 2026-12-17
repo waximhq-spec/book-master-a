@@ -441,3 +441,17 @@ def test_old_rejections_without_reason_are_redone(monkeypatch):
     kept = c.execute("SELECT kept FROM passages WHERE book_id=? AND ord=? AND part=?", (j["id"], first[0], first[1])).fetchone()["kept"]
     c.close()
     assert kept == 0
+
+
+def test_gemini_declining_is_recorded(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def declined(k, m, t, strict=False):
+        raise polish.Declined("recitation")
+    monkeypatch.setattr(polish, "ask_gemini", declined)
+    j = _pdf_book("polish-7")
+    r = client.post(f"/api/books/{j['id']}/polish").json()
+    assert r["done"] == 1 and "wait" not in r          # settled at once, not retried
+    c = db.connect()
+    assert c.execute("SELECT reason FROM passages WHERE book_id=?", (j["id"],)).fetchone()["reason"] == "declined by Gemini (recitation)"
+    c.close()
