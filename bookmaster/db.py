@@ -45,14 +45,16 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 );
 CREATE TABLE IF NOT EXISTS passages (
   book_id INTEGER NOT NULL, ord INTEGER NOT NULL, part INTEGER NOT NULL, text TEXT NOT NULL,
-  kept INTEGER NOT NULL DEFAULT 0,          -- 1: Gemini's version was rejected, the book's own text is kept
+  kept INTEGER NOT NULL DEFAULT 0,          -- 1: Gemini changed words, the book's own text is kept; 2: Gemini failed
   PRIMARY KEY (book_id, ord, part)
 );
 CREATE INDEX IF NOT EXISTS ix_ch_book ON chapters(book_id, ord);
 CREATE INDEX IF NOT EXISTS ix_bm_book ON bookmarks(book_id, sentence);
 """
 # Columns added after a table first shipped: (table, column, definition). Added on start-up if missing.
-MIGRATIONS = [("positions", "info", "TEXT NOT NULL DEFAULT '{}'")]
+MIGRATIONS = [("positions", "info", "TEXT NOT NULL DEFAULT '{}'"),
+              ("passages", "reason", "TEXT"),                       # why a chunk kept the original text
+              ("passages", "tries", "INTEGER NOT NULL DEFAULT 0")]  # Gemini attempts so far
 
 ID_TABLES = {"books", "chapters", "bookmarks"}
 _lock = threading.RLock()

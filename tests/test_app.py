@@ -334,7 +334,7 @@ def test_gemini_polish_flow(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     calls = []
 
-    def fake(key, model, text):
+    def fake(key, model, text, strict=False):
         calls.append((key, model))
         body = polish._as_paragraph(text).replace("THE BRAND GAP ", "")
         return "## Heading\n\n" + body
@@ -361,18 +361,28 @@ def test_gemini_polish_flow(monkeypatch):
 
 def test_gemini_rewrite_is_rejected(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(polish, "ask_gemini", lambda k, m, t: "A short summary of the chapter about brands.")
+    asked = []
+
+    def summary(k, m, t, strict=False):
+        asked.append(strict)
+        return "A short summary of the chapter about brands."
+    monkeypatch.setattr(polish, "ask_gemini", summary)
     j = _pdf_book("polish-2")
     while not client.post(f"/api/books/{j['id']}/polish").json()["finished"]:
         pass
     b = client.get(f"/api/books/{j['id']}").json()
     assert b["polished"] == {}          # every chunk kept the book's own words, so the player uses the original
+    assert asked[:2] == [False, True]   # a second, stricter try before giving up
+    c = db.connect()
+    reasons = [r["reason"] for r in c.execute("SELECT reason FROM passages WHERE book_id=?", (j["id"],))]
+    c.close()
+    assert reasons and all(r.startswith("changed words: kept ") for r in reasons)
 
 
 def test_gemini_rate_limit_and_no_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
 
-    def limited(k, m, t):
+    def limited(k, m, t, strict=False):
         raise polish.RateLimited(12)
     monkeypatch.setattr(polish, "ask_gemini", limited)
     j = _pdf_book("polish-3")
@@ -390,3 +400,44 @@ def test_position_keeps_chapter_and_version():
     client.put(f"/api/books/{j['id']}/position", json={"sentence": 5, "total": 10, "ch": 2, "frac": 0.25, "v": "0,1"})
     p = client.get(f"/api/books/{j['id']}/position").json()["position"]
     assert (p["ch"], p["frac"], p["v"]) == (2, 0.25, "0,1")
+
+
+def test_gemini_errors_are_retried_then_skipped(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    state = {"fail": True, "n": 0}
+
+    def flaky(k, m, t, strict=False):
+        state["n"] += 1
+        if state["fail"]:
+            raise polish.PolishError("Gemini answered 503: overloaded")
+        return polish._as_paragraph(t)
+    monkeypatch.setattr(polish, "ask_gemini", flaky)
+    j = _pdf_book("polish-4")
+    r = client.post(f"/api/books/{j['id']}/polish").json()
+    assert r["wait"] == 15 and r["done"] == 0 and not r["finished"]      # not settled: tried again later
+    state["fail"] = False
+    while not client.post(f"/api/books/{j['id']}/polish").json()["finished"]:
+        pass
+    assert client.get(f"/api/books/{j['id']}").json()["polished"]          # the retry succeeded
+    # a chunk that keeps failing is left with the book's own text after three tries
+    state["fail"] = True
+    k = _pdf_book("polish-5")
+    results = [client.post(f"/api/books/{k['id']}/polish").json() for _ in range(3)]
+    assert [x["done"] for x in results] == [0, 0, 1] and results[2]["wait"] == 0
+
+
+def test_old_rejections_without_reason_are_redone(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(polish, "ask_gemini", lambda k, m, t, strict=False: polish._as_paragraph(t))
+    j = _pdf_book("polish-6")
+    first = polish.plan(db.connect(), j["id"])[0]
+    c = db.connect()
+    c.execute("INSERT INTO passages(book_id, ord, part, text, kept) VALUES (?,?,?,?,1)", (j["id"], first[0], first[1], first[2]))
+    c.commit()
+    c.close()
+    while not client.post(f"/api/books/{j['id']}/polish").json()["finished"]:
+        pass
+    c = db.connect()
+    kept = c.execute("SELECT kept FROM passages WHERE book_id=? AND ord=? AND part=?", (j["id"], first[0], first[1])).fetchone()["kept"]
+    c.close()
+    assert kept == 0
