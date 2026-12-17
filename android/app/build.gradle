@@ -8,7 +8,7 @@ android {
         minSdk 26
         targetSdk 34
         versionCode Integer.parseInt((project.findProperty('vc') ?: '1').toString())
-        versionName "1.${project.findProperty('vc') ?: '0'}"
+        versionName "1.${project.findProperty('vc') ?: '0'}"  // signed build
     }
     signingConfigs {
         // The same key on every build, so a new APK installs over the old one. Set by the build workflow.
