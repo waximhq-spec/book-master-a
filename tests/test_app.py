@@ -16,7 +16,7 @@ if os.environ.get("TEST_DATABASE_URL"):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bookmaster import db, ingest, polish, tts  # noqa: E402
+from bookmaster import db, define, ingest, polish, tts  # noqa: E402
 
 if os.environ.get("DATABASE_URL"):  # start from empty tables
     _c = db.connect()
@@ -260,13 +260,124 @@ def test_bookmarks_crud():
     assert client.post(url, json={"sentence": 7, "text": "again"}).json() == {"id": bid, "duplicate": True}
     client.post(url, json={"sentence": 2, "text": "Earlier one."})
     rows = client.get(url).json()
-    assert [b["sentence"] for b in rows] == [2, 7] and rows[1]["chapter"] == "Part 1"
+    assert [b["sentence"] for b in rows] == [7, 2] and rows[0]["chapter"] == "Part 1"   # oldest first
     assert client.patch(f"/api/bookmarks/{bid}", json={"note": "  great line "}).status_code == 200
     assert next(b for b in client.get(url).json() if b["id"] == bid)["note"] == "great line"
     assert client.delete(f"/api/bookmarks/{bid}").status_code == 200
     assert [b["sentence"] for b in client.get(url).json()] == [2]
     client.delete(f"/api/books/{j['id']}")
     assert client.get(url).status_code == 404
+
+
+def test_highlights_parts_of_sentences_and_cleanup():
+    j = add("hl-1", "text", [{"label": "1", "text": PROSE * 10}], title="HL Book")
+    url = f"/api/books/{j['id']}/bookmarks"
+    whole = client.post(url, json={"sentence": 3, "text": "A whole sentence.", "ch": 0, "chapter": "One"}).json()
+    part = client.post(url, json={"sentence": 3, "text": "whole", "ch": 0, "start_off": 2, "end_off": 7}).json()
+    assert not whole["duplicate"] and not part["duplicate"] and whole["id"] != part["id"]
+    assert client.post(url, json={"sentence": 3, "text": "whole", "start_off": 2, "end_off": 7}).json()["duplicate"] is True
+    span = client.post(url, json={"sentence": 4, "end_sentence": 5, "text": "Two sentences."}).json()
+    assert not span["duplicate"]
+    assert client.post(url, json={"sentence": 6, "end_sentence": 5, "text": "x"}).status_code == 422     # ends before it starts
+    assert client.post(url, json={"sentence": 6, "text": "x", "start_off": 5, "end_off": 2}).status_code == 422
+    assert client.post(url, json={"sentence": -1, "text": "x"}).status_code == 422
+    assert client.post(url, json={"sentence": 1, "text": ""}).status_code == 422
+    rows = client.get(url).json()
+    assert [(r["sentence"], r["start_off"], r["end_off"]) for r in rows][:2] == [(3, 0, -1), (3, 2, 7)] and rows[0]["ch"] == 0
+    everything = client.get("/api/highlights").json()
+    assert {r["book"] for r in everything if r["book_id"] == j["id"]} == {"HL Book"} and len(everything) >= 3
+    assert client.post("/api/books/999999/bookmarks", json={"sentence": 1, "text": "x"}).status_code == 404
+    client.delete(f"/api/books/{j['id']}")
+    assert not [r for r in client.get("/api/highlights").json() if r["book_id"] == j["id"]]   # they go with the book
+
+
+def test_chapter_pause_setting_is_shared_between_devices():
+    assert client.put("/api/prefs", json={"transition": "soon"}).status_code == 422
+    assert client.put("/api/prefs", json={"transition": "3", "t": 123.5}).json() == {"transition": "3", "t": 123.5}
+    assert client.get("/api/prefs").json() == {"transition": "3", "t": 123.5}
+    assert client.put("/api/prefs", json={"transition": "stop", "t": 200}).json()["transition"] == "stop"
+    # only the listening settings come back: the legacy settings rows (with the Gemini key) never do
+    c = db.connect()
+    c.execute("INSERT INTO settings(key, value) VALUES ('OPENAI_API_KEY', 'sekrit') ON CONFLICT (key) DO NOTHING") if db.is_postgres() \
+        else c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('OPENAI_API_KEY', 'sekrit')")
+    c.commit(); c.close()
+    assert "sekrit" not in client.get("/api/prefs").text
+
+
+def test_define_asks_gemini_once_and_caches(monkeypatch):
+    calls = []
+
+    def fake(key, model, word, sentence):
+        calls.append((word, sentence))
+        return {"word": word, "pronunciation": "/x/", "part_of_speech": "noun", "definition": "a thing",
+                "contextual_meaning": "the thing here", "example": "An example."}
+
+    monkeypatch.setattr(define, "ask", fake)
+    monkeypatch.setattr(polish, "credentials", lambda con: ("k", "m"))
+    body = {"word": "Brand,", "sentence": "The brand is not what you say it is."}
+    first = client.post("/api/define", json=body).json()
+    assert first["cached"] is False and first["definition"] == "a thing" and first["pronunciation"] == "/x/"
+    again = client.post("/api/define", json={**body, "word": "brand"}).json()    # punctuation and case don't matter
+    assert again["cached"] is True and len(calls) == 1
+    assert calls[0] == ("Brand,", "The brand is not what you say it is.")        # only the word and its sentence are sent
+    other = client.post("/api/define", json={"word": "brand", "sentence": "A different sentence about a brand."}).json()
+    assert other["cached"] is False and len(calls) == 2                          # another context: asked again
+    assert client.post("/api/define", json={"word": "one two three four five six seven", "sentence": "s"}).status_code == 422
+    assert client.post("/api/define", json={"word": "...", "sentence": "s"}).status_code == 422
+    assert client.post("/api/define", json={"word": "", "sentence": "s"}).status_code == 422
+
+
+def test_define_failures_are_reported(monkeypatch):
+    monkeypatch.setattr(polish, "credentials", lambda con: ("k", "m"))
+
+    def down(*a):
+        raise define.DefineError("Gemini could not be reached")
+
+    monkeypatch.setattr(define, "ask", down)
+    r = client.post("/api/define", json={"word": "zzfail", "sentence": "A sentence."})
+    assert r.status_code == 502 and "could not be reached" in r.json()["detail"]
+    monkeypatch.setattr(polish, "credentials", lambda con: None)
+    assert client.post("/api/define", json={"word": "zzother", "sentence": "A sentence."}).status_code == 503
+
+
+def test_define_answers_are_cleaned():
+    got = define.clean({"word": "run", "definition": "to move fast", "example": 5, "evil": "<script>"}, "ran")
+    assert set(got) == set(define.FIELDS) and got["example"] == "5" and got["pronunciation"] == ""
+    for bad in ("text", None, [], {}, {"definition": "", "contextual_meaning": ""}):
+        try:
+            define.clean(bad, "x")
+        except define.DefineError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+    assert define.normalize("  \u201cDon\u2019t!\u201d ") == "don't" and define.normalize("Well  known,") == "well known"
+
+
+def test_define_reads_gemini_json(monkeypatch):
+    import io
+    import json as _json
+
+    class Resp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    seen = {}
+
+    def fake_open(req, timeout=0):
+        seen["body"] = _json.loads(req.data)
+        seen["auth"] = req.headers.get("Authorization")
+        reply = '```json\n{"word": "brand", "definition": "a name", "contextual_meaning": "reputation"}\n```'
+        return Resp(_json.dumps({"choices": [{"message": {"content": reply}}]}).encode())
+
+    monkeypatch.setattr(define.urllib.request, "urlopen", fake_open)
+    out = define.ask("KEY", "model-x", "brand", "The brand is what they say.")
+    assert out["definition"] == "a name" and out["pronunciation"] == "" and seen["auth"] == "Bearer KEY"
+    assert _json.loads(seen["body"]["messages"][1]["content"]) == {"tapped": "brand", "sentence": "The brand is what they say."}
+    monkeypatch.setattr(define.urllib.request, "urlopen", lambda req, timeout=0: Resp(b'{"choices": [{"message": {"content": "not json"}}]}'))
+    try:
+        define.ask("K", "m", "w", "s")
+        raise AssertionError("accepted a malformed answer")
+    except define.DefineError as exc:
+        assert "unexpected" in str(exc)
 
 
 def test_position_details_and_continue_listening():

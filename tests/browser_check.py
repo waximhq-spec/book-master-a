@@ -151,6 +151,18 @@ HTMLMediaElement.prototype.play = function () {
 """
 
 
+
+WATCH_FLOW = """
+window.__shows = []; window.__adv = [];
+(function hook() {
+  if (typeof player === 'undefined' || !player || !player.show) return setTimeout(hook, 50);
+  const show = player.show.bind(player);
+  player.show = (i, a) => { window.__shows.push([i, performance.now()]); show(i, a); };
+  let last = player.i;
+  setInterval(() => { if (player && player.i !== last) { last = player.i; window.__adv.push([player.i, performance.now()]); } }, 15);
+})();
+"""
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -363,15 +375,15 @@ def main():
             p4.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Mr. Smith')), false)")
             p4.click("#mark")
             p4.wait_for_function("document.querySelector('#mark').getAttribute('aria-pressed') === 'true'")
-            check("Bookmarked" in p4.text_content("#status"), "bookmark saved")
+            check("Highlighted" in p4.text_content("#status"), "highlight saved")
             p4.click("#toc")
             p4.click("[data-tab=marks]")
-            check(p4.text_content(".marks .q").startswith("“Mr. Smith"), "bookmark listed with its sentence")
+            check(p4.text_content(".marks .q").startswith("“Mr. Smith"), "highlight listed with its sentence")
             p4.click("[data-note]")
             p4.fill(".note-in", "Read this again")
             p4.keyboard.press("Enter")
             p4.wait_for_selector(".marks .nt")
-            check(p4.text_content(".marks .nt") == "Read this again", "note added to the bookmark")
+            check(p4.text_content(".marks .nt") == "Read this again", "note added to the highlight")
             p4.wait_for_timeout(600)
             p4.screenshot(path=str(SHOTS / "bookmarks.png"))
             p4.click("[data-close]")
@@ -379,9 +391,9 @@ def main():
             p4.reload()
             p4.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
             p4.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Mr. Smith')), false)")
-            check(p4.get_attribute("#mark", "aria-pressed") == "true", "bookmark kept after reload")
+            check(p4.get_attribute("#mark", "aria-pressed") == "true", "highlight kept after reload")
             p4.click("#toc"); p4.click("[data-tab=marks]"); p4.click(".marks .go")
-            check(p4.text_content("#now").startswith("Mr. Smith") and p4.is_hidden("#panel"), "tapping a bookmark jumps to it")
+            check(p4.text_content("#now").startswith("Mr. Smith") and p4.is_hidden("#panel"), "tapping a highlight jumps to it")
             # sleep timer: end of chapter
             p4.evaluate("player.seek(player.starts[1] + 1, false)")
             p4.click("#sleep")
@@ -536,6 +548,223 @@ def main():
             pg.click("#toc")
             check("Text tidied by Gemini" in pg.text_content("#panel .sub"), "contents says the text was tidied")
             pg.close()
+
+
+            # ---- chapter pause, tap-to-define, highlights
+            fake_gemini = {"fail": False, "calls": []}
+
+            def gemini_route(route):
+                import json as _j
+                fake_gemini["calls"].append(_j.loads(route.request.post_data))
+                if fake_gemini["fail"]:
+                    return route.fulfill(status=502, content_type="application/json", body='{"detail": "Gemini could not be reached"}')
+                w = fake_gemini["calls"][-1]["word"]
+                route.fulfill(status=200, content_type="application/json", body=_j.dumps(
+                    {"word": w, "pronunciation": "/tɛst/", "part_of_speech": "noun", "definition": f"meaning of {w}",
+                     "contextual_meaning": "as used here", "example": "An example.", "cached": False}))
+
+            def new_player(engine):
+                c = br.new_context(viewport={"width": 1280, "height": 800})
+                c.add_init_script(WATCH_FLOW + RECORD_PLAY + FAKE_SPEECH)
+                c.add_init_script(f"localStorage.setItem('engine', JSON.stringify('{engine}'))")
+                c.route("**/api/tts", lambda route: fake_voice(route, []))
+                c.route("**/api/define", gemini_route)
+                pg_ = c.new_page()
+                pg_.on("pageerror", lambda e: errors.append(str(e)))
+                pg_.goto(base + "/")
+                pg_.wait_for_selector(".books li a")
+                pg_.click("text=Zag Test EPUB3")
+                pg_.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+                pg_.evaluate("setTimeout(() => {}, 0)")
+                return c, pg_
+
+            def gap(pg_, target):   # ms between the chapter's last sentence ending and the next one showing
+                return pg_.evaluate("t => { const a = window.__adv.find(x => x[0] === t), s = window.__shows.filter(x => x[0] === t).pop();"
+                                    " return a && s ? s[1] - a[1] : null; }", target)
+
+            def spoken_count(pg_, text):
+                return pg_.evaluate("t => (window.__spoken || []).filter(x => x.said === t).length + (window.__played || []).filter(x => x === t).length", text)
+
+            for engine in ("microsoft", "system"):
+                tag = "neural voice" if engine == "microsoft" else "device voice"
+                cx, pt = new_player(engine)
+                t2 = pt.evaluate("player.starts[2]")
+                first2 = pt.evaluate("player.sents[player.starts[2]].t")
+                n_all = pt.evaluate("player.n")
+                check(pt.evaluate("player.transition") == "now", f"chapters continue immediately by default ({tag})")
+                for mode, want in (("now", 0), ("2", 2000), ("3", 3000)):
+                    pt.evaluate("([m, t]) => { player.setTransition(m); window.__adv.length = 0; window.__shows.length = 0; player.seek(t - 1, false); }", [mode, t2])
+                    pt.click("#play")
+                    pt.wait_for_function("t => window.__shows.some(x => x[0] === t)", arg=t2, timeout=20000)
+                    g = gap(pt, t2)
+                    check((g is None or g < 400) if want == 0 else (g is not None and want - 150 <= g <= want + 700),   # 'now': too quick for the 15 ms poll to even see
+                          f"mode {mode}: {g and round(g)} ms between chapters ({tag})")
+                    pt.click("#play")
+                # the whole last sentence is heard, the next chapter's first sentence once
+                pt.evaluate("player.setTransition('2'); window.__spoken = []; window.__played = []; player.seek(player.starts[2] - 1, false)")
+                last1 = pt.evaluate("player.sents[player.starts[2] - 1].t")
+                pt.click("#play")
+                pt.wait_for_function("t => window.__shows.some(x => x[0] === t + 1)", arg=t2, timeout=20000)
+                pt.wait_for_timeout(1500)
+                check(spoken_count(pt, last1) + spoken_count(pt, first2) >= 1 and spoken_count(pt, first2) <= 1, f"each sentence read once around the chapter break ({tag})")
+                pt.click("#play")
+                # stop after every chapter
+                pt.evaluate("player.setTransition('stop'); window.__spoken = []; window.__played = []; window.__adv.length = 0; player.seek(player.starts[2] - 1, false)")
+                pt.click("#play")
+                pt.wait_for_function("t => window.__adv.some(x => x[0] === t)", arg=t2, timeout=20000)
+                pt.wait_for_timeout(1500)
+                check(not pt.evaluate("player.playing") and pt.evaluate("player.i") == t2 and pt.text_content("#now") == first2,
+                      f"stop mode waits at the start of the next chapter ({tag})")
+                check(spoken_count(pt, first2) == 0, f"stop mode did not read the next chapter yet ({tag})")
+                pt.click("#play")
+                pt.wait_for_timeout(1200)
+                check(spoken_count(pt, first2) == 1, f"play continues with the next chapter's first sentence once ({tag})")
+                pt.click("#play")
+                # a pending pause: pausing, skipping and leaving cancel it
+                pt.evaluate("player.setTransition('5'); window.__shows.length = 0; window.__adv.length = 0; player.seek(player.starts[2] - 1, false)")
+                pt.click("#play")
+                pt.wait_for_function("t => window.__adv.some(x => x[0] === t)", arg=t2, timeout=20000)
+                pt.click("#play")   # pause during the pending pause
+                pt.wait_for_timeout(5800)
+                check(not pt.evaluate("player.playing") and not pt.evaluate("t => window.__shows.some(x => x[0] === t)", t2),
+                      f"pausing during the pause cancels it ({tag})")
+                pt.evaluate("player.setTransition('5'); window.__shows.length = 0; window.__adv.length = 0; player.seek(player.starts[2] - 1, false)")
+                pt.click("#play")
+                pt.wait_for_function("t => window.__adv.some(x => x[0] === t)", arg=t2, timeout=20000)
+                pt.evaluate("t => player.seek(t + 2)", t2)
+                pt.wait_for_timeout(5800)
+                shown_after = pt.evaluate("t => window.__shows.map(x => x[0]).filter(i => i >= t).slice(0, 6)", t2)
+                check(t2 not in shown_after and shown_after[:1] == [t2 + 2], f"skipping during the pause overrides it ({tag}: {shown_after})")
+                pt.click("#play")
+                # the last chapter of the book
+                pt.evaluate("player.setTransition('5'); player.seek(player.n - 1, false)")
+                pt.click("#play")
+                pt.wait_for_function("document.querySelector('#status').textContent === 'The end.'", timeout=20000)
+                check(not pt.evaluate("player.playing"), f"the last chapter just ends, no pause ({tag})")
+                # leaving the player cancels a pending pause
+                pt.evaluate("player.setTransition('5'); window.__adv.length = 0; player.seek(player.starts[2] - 1, false)")
+                pt.click("#play")
+                pt.wait_for_function("t => window.__adv.some(x => x[0] === t)", arg=t2, timeout=20000)
+                before = pt.evaluate("(window.__spoken || []).length + (window.__played || []).length")
+                pt.evaluate("location.hash = '#/'")
+                pt.wait_for_timeout(5800)
+                after = pt.evaluate("(window.__spoken || []).length + (window.__played || []).length")
+                check(before == after, f"leaving the player cancels the pending pause ({tag})")
+                if engine == "microsoft":
+                    pt.evaluate("player = null")
+                    pt.goto(base + "/")
+                    pt.wait_for_selector(".books li a")
+                    # the choice is shared: a second device (empty storage) picks it up
+                    cx2, p2 = new_player("microsoft")
+                    p2.wait_for_function("player.transition === '5'", timeout=8000)
+                    check(p2.evaluate("JSON.parse(localStorage.getItem('transition'))") == "5", "the chapter pause follows you to another device")
+                    with p2.expect_response("**/api/prefs") as _r:
+                        p2.evaluate("player.setTransition('now')")
+                    cx2.close()
+                cx.close()
+
+            # tap a word: its meaning, while the book keeps playing
+            cx, pt = new_player("microsoft")
+            pt.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Mr. Smith')), false)")
+            WORD_XY = """w => { const tn = document.querySelector('#now').firstChild, i = tn.data.indexOf(w);
+              const r = document.createRange(); r.setStart(tn, i); r.setEnd(tn, i + w.length); const b = r.getBoundingClientRect();
+              return [b.left + b.width / 2, b.top + b.height / 2]; }"""
+            x, y = pt.evaluate(WORD_XY, "Smith")
+            pt.click("#play")
+            pt.wait_for_function("player.playing && player.ms && !player.ms.audio.paused", timeout=10000)
+            pt.mouse.click(x, y)
+            pt.wait_for_selector("#sheet .sd")
+            pt.wait_for_function("document.querySelector('#sheet .sd').textContent.startsWith('meaning of')")
+            req = fake_gemini["calls"][-1]
+            check(req["word"] == "Smith" and req["sentence"].startswith("Mr. Smith"), f"tapping a word sends the word and its sentence only ({req['word']!r})")
+            check(pt.evaluate("player.playing") and pt.text_content("#sheet .sw") == "Smith" and "/tɛst/" in pt.text_content("#sheet .sp"),
+                  "definition shown with pronunciation while playback carries on")
+            pt.screenshot(path=str(SHOTS / "define.png"))
+            n_calls = len(fake_gemini["calls"])
+            pt.keyboard.press("Escape")
+            check(pt.is_hidden("#sheet") if pt.query_selector("#sheet") else True, "Escape closes the definition")
+            check(pt.evaluate("player.playing"), "closing the definition leaves playback running")
+            pt.click("#play")
+            i_before = pt.evaluate("player.i")
+            x, y = pt.evaluate(WORD_XY, "Smith") if pt.evaluate("player.sents[player.i].t.includes('Smith')") else (None, None)
+            if x is not None:
+                pt.mouse.click(x, y); pt.wait_for_selector("#sheet .sd")
+                check(len(fake_gemini["calls"]) == n_calls, "the same word in the same sentence is answered from the cache")
+                pt.mouse.click(30, 400)   # outside the sheet
+                check(pt.query_selector("#sheet") is None and not pt.evaluate("player.playing") and pt.evaluate("player.i") == i_before,
+                      "tapping outside closes it and nothing else happens (position kept, no play/pause toggle)")
+            # a failure, then retry
+            pt.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('A brand is')), false)")
+            x, y = pt.evaluate(WORD_XY, "gut")
+            fake_gemini["fail"] = True
+            pt.mouse.click(x, y)
+            pt.wait_for_selector("#sheet button[data-act=retry]")
+            check("could not be reached" in pt.text_content("#sheet .sd"), "a Gemini failure is shown with a Try again button")
+            fake_gemini["fail"] = False
+            pt.click("#sheet button[data-act=retry]")
+            pt.wait_for_function("document.querySelector('#sheet .sd')?.textContent === 'meaning of gut'")
+            check(True, "Try again fetches the definition")
+            pt.keyboard.press("Escape")
+            # a phrase: select words, define them, highlight them
+            pt.evaluate("""() => { const tn = document.querySelector('#now').firstChild, a = tn.data.indexOf('gut feeling');
+              getSelection().setBaseAndExtent(tn, a, tn, a + 'gut feeling'.length); }""")
+            pt.wait_for_selector("#sheet .sd")
+            check(fake_gemini["calls"][-1]["word"] == "gut feeling" and pt.query_selector("#sheet button[data-act=hl]") is not None,
+                  "selecting a phrase defines it and offers Highlight")
+            pt.click("#sheet button[data-act=hl]")
+            pt.wait_for_function("player.marks.some(m => m.text === 'gut feeling')")
+            m = pt.evaluate("player.marks.find(m => m.text === 'gut feeling')")
+            check(m["start_off"] == pt.evaluate("player.sents[player.i].t.indexOf('gut feeling')") and m["end_off"] == m["start_off"] + 11 and m["ch"] == 1,
+                  f"a selected passage is saved with its offsets and chapter ({m['start_off']}-{m['end_off']})")
+            # too many words
+            pt.evaluate("""() => { const tn = document.querySelector('#now').firstChild;
+              getSelection().setBaseAndExtent(tn, 0, tn, tn.data.length); }""")
+            pt.wait_for_selector("#sheet .sd")
+            check("up to 6 words" in pt.text_content("#sheet .sd"), "a long selection is not sent to Gemini")
+            pt.keyboard.press("Escape")
+
+            # highlights: the sentence, the list, the way back into the book
+            pt.evaluate("player.marks.length = 0")
+            pt.reload()
+            pt.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            check(pt.evaluate("player.marks.length") >= 1, "highlights are kept on the server")
+            pt.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Differentiation')), false)")
+            pt.click("#mark")
+            pt.wait_for_function("document.querySelector('#mark').getAttribute('aria-pressed') === 'true'")
+            pt.click("#mark")
+            pt.wait_for_function("document.querySelector('#mark').getAttribute('aria-pressed') === 'false'")
+            check("removed" in pt.text_content("#status"), "the highlight button toggles")
+            pt.click("#mark")
+            pt.wait_for_function("document.querySelector('#mark').getAttribute('aria-pressed') === 'true'")
+            pt.click("#toc"); pt.click("[data-tab=marks]")
+            check(pt.text_content(".marks li:last-child .mm") == "Chapter One" and "Saved today" in pt.text_content(".marks li:last-child .acts"),
+                  "the list shows chapter title, text and date, oldest first")
+            check(pt.evaluate("document.querySelector('.panel .tabs').textContent").count("Highlights") == 1, "the tab is called Highlights")
+            pt.click("[data-close]")
+            pt.evaluate("location.hash = '#/highlights'")
+            pt.wait_for_selector("#hls li")
+            items = pt.eval_on_selector_all("#hls .q", "els => els.map(e => e.textContent)")
+            check(len(items) >= 2 and any(t.startswith("“Differentiation") for t in items), f"the Highlights page lists every highlight ({len(items)})")
+            # a second device sees them, and tapping one opens the book there and listens
+            cx3 = br.new_context(viewport={"width": 1280, "height": 800})
+            cx3.add_init_script(FAKE_SPEECH + "localStorage.setItem('engine', JSON.stringify('system'))")
+            p3b = cx3.new_page()
+            p3b.on("pageerror", lambda e: errors.append(str(e)))
+            p3b.goto(base + "/#/highlights")
+            p3b.wait_for_selector("#hls li")
+            p3b.click("#hls li:has-text('Differentiation') .go")
+            p3b.wait_for_function("document.querySelector('#now')?.textContent.startsWith('Differentiation')")
+            check(p3b.text_content("#chap") == "Chapter One" and p3b.evaluate("player.playing"),
+                  "a highlight opens its book at the right chapter and carries on listening")
+            p3b.click("#play")
+            p3b.goto(base + "/#/highlights")
+            p3b.wait_for_selector("#hls li")
+            n0 = p3b.eval_on_selector_all("#hls li", "els => els.length")
+            p3b.click("#hls li:first-child [data-del]")
+            p3b.wait_for_function("n => document.querySelectorAll('#hls li').length === n - 1", arg=n0)
+            check(True, "a highlight can be deleted from the list")
+            cx3.close()
+            cx.close()
 
             check(not errors, f"no page errors {errors}")
             br.close()

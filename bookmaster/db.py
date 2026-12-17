@@ -48,13 +48,25 @@ CREATE TABLE IF NOT EXISTS passages (
   kept INTEGER NOT NULL DEFAULT 0,          -- 1: Gemini changed words, the book's own text is kept; 2: Gemini failed
   PRIMARY KEY (book_id, ord, part)
 );
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);   -- also holds the legacy LLM settings
+CREATE TABLE IF NOT EXISTS definitions (        -- cached answers for tap-to-define: word + language + the sentence it sat in
+  key TEXT PRIMARY KEY, word TEXT NOT NULL, lang TEXT NOT NULL DEFAULT 'en', data TEXT NOT NULL, created DOUBLE PRECISION NOT NULL
+);
 CREATE INDEX IF NOT EXISTS ix_ch_book ON chapters(book_id, ord);
 CREATE INDEX IF NOT EXISTS ix_bm_book ON bookmarks(book_id, sentence);
 """
+# After the added columns exist: no two highlights of the same words, and the cache table closed to the public API.
+POST_SCHEMA = ["CREATE UNIQUE INDEX IF NOT EXISTS ux_bm_dedup ON bookmarks(book_id, sentence, end_sentence, start_off)"]
+PG_POST_SCHEMA = ["ALTER TABLE definitions ENABLE ROW LEVEL SECURITY"]
 # Columns added after a table first shipped: (table, column, definition). Added on start-up if missing.
 MIGRATIONS = [("positions", "info", "TEXT NOT NULL DEFAULT '{}'"),
               ("passages", "reason", "TEXT"),                       # why a chunk kept the original text
-              ("passages", "tries", "INTEGER NOT NULL DEFAULT 0")]  # Gemini attempts so far
+              ("passages", "tries", "INTEGER NOT NULL DEFAULT 0"),  # Gemini attempts so far
+              # a bookmark became a highlight: a sentence, or several, or a part of one
+              ("bookmarks", "end_sentence", "INTEGER NOT NULL DEFAULT -1"),   # -1: just the one sentence
+              ("bookmarks", "ch", "INTEGER NOT NULL DEFAULT -1"),             # chapter number in the reader
+              ("bookmarks", "start_off", "INTEGER NOT NULL DEFAULT 0"),       # character offsets into the first / last sentence
+              ("bookmarks", "end_off", "INTEGER NOT NULL DEFAULT -1")]
 
 ID_TABLES = {"books", "chapters", "bookmarks"}
 _lock = threading.RLock()
@@ -222,7 +234,7 @@ def _schema_current(con) -> bool:
     pairs = ", ".join(f"('{t}','{c}')" for t, c, _ in MIGRATIONS)
     try:
         r = con.execute("SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() "
-                        f"AND (table_name, column_name) IN ({pairs})), to_regclass('ix_bm_book') IS NOT NULL").fetchone()
+                        f"AND (table_name, column_name) IN ({pairs})), to_regclass('ux_bm_dedup') IS NOT NULL AND to_regclass('definitions') IS NOT NULL").fetchone()
         return bool(r) and r[0] == len(MIGRATIONS) and bool(r[1])
     except Exception:  # noqa: BLE001
         con.rollback()
@@ -245,11 +257,15 @@ def _ensure_schema() -> None:
                 con.executescript(_pg_schema())
                 for table, col, kind in MIGRATIONS:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {kind}")
+                for q in POST_SCHEMA + PG_POST_SCHEMA:
+                    con.execute(q)
             else:
                 con.executescript(SCHEMA)
                 for table, col, kind in MIGRATIONS:
                     if col not in [r[1] for r in con.execute(f"PRAGMA table_info({table})")]:
                         con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+                for q in POST_SCHEMA:
+                    con.execute(q)
             con.commit()
         finally:
             con.close()

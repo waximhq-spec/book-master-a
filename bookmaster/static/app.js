@@ -31,7 +31,7 @@ function route() {
   if (player) { player.close(); player = null; }
   const m = location.hash.match(/^#\/read\/(\d+)/);
   if (updateReady && !m && !busy) { location.reload(); return; }   // a newer version was fetched in the background
-  if (m) openReader(+m[1]); else library();
+  if (m) openReader(+m[1]); else if (location.hash === "#/highlights") highlightsPage(); else library();
 }
 addEventListener("hashchange", route);
 
@@ -58,6 +58,37 @@ function polishBook(id) {
 }
 const polishText = (p) => `Tidying the text with Gemini · ${p.total ? Math.floor((100 * p.done) / p.total) : 0}%`;
 
+// ================================================================== highlights across all books
+async function highlightsPage() {
+  document.title = "Highlights";
+  document.body.className = "lib-page";
+  app.innerHTML = `<main class="lib"><a class="hlink" href="#/">← Your books</a><p class="brand">Highlights</p><p class="msg" id="hlmsg">Loading…</p><ul class="marks" id="hls"></ul></main>`;
+  let rows;
+  try { rows = await api("/api/highlights"); } catch (e) { $("#hlmsg").textContent = e.message; return; }
+  if (location.hash !== "#/highlights") return;
+  const draw = () => {
+    $("#hlmsg").textContent = rows.length ? "" : "Nothing highlighted yet. While listening, tap the highlight button, or select some words.";
+    $("#hls").innerHTML = rows.map((m) => `<li data-id="${m.id}"><button class="go" data-b="${m.book_id}" data-id="${m.id}">
+      <span class="mm">${esc(m.book)}${m.chapter ? ` · ${esc(m.chapter)}` : ""}</span>
+      <span class="q">“${esc(m.text.length > 240 ? m.text.slice(0, 237) + "…" : m.text)}”</span></button>
+      ${m.note ? `<span class="note"><span class="nt">${esc(m.note)}</span></span>` : ""}
+      <span class="acts"><span class="mm">${ago(m.created)}</span><button class="lnk" data-del="${m.id}">Delete</button></span></li>`).join("");
+  };
+  draw();
+  $("#hls").onclick = async (ev) => {
+    const b = ev.target.closest("button");
+    if (!b) return;
+    if (b.dataset.del) {
+      await api(`/api/bookmarks/${b.dataset.del}`, { method: "DELETE" }).catch(() => {});
+      rows = rows.filter((r) => String(r.id) !== b.dataset.del); draw(); return;
+    }
+    const m = rows.find((r) => String(r.id) === b.dataset.id);
+    if (!m) return;
+    store.set(`goto:${m.book_id}`, { sentence: m.sentence, text: m.text, ch: m.ch, play: true });   // open the book there, and listen
+    location.hash = `#/read/${m.book_id}`;
+  };
+}
+
 // ================================================================== library
 let libraryBooks = [];
 const LIB_KEY = "lib1";   // the last list seen: shown at once, then replaced by the live one
@@ -67,6 +98,7 @@ async function library() {
   app.innerHTML = `<main class="lib"><p class="brand">Book Master</p><div id="cont"></div>
     <input class="search" id="search" type="search" placeholder="Search your books" aria-label="Search your books" hidden>
     <p class="label" id="libl" hidden>Your library</p><ul class="books" id="books"></ul>
+    <a class="hlink" href="#/highlights">Highlights</a>
     <label class="add" tabindex="0">Add a book<input type="file" id="file" accept=".pdf,.epub,.txt,application/pdf,application/epub+zip,text/plain" hidden></label>
     <p class="msg" id="msg" role="status" aria-live="polite"></p></main>`;
   $("#file").onchange = (e) => e.target.files[0] && addBook(e.target.files[0]);
@@ -626,6 +658,9 @@ const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const SLEEP_MINUTES = [5, 10, 15, 30, 45, 60];
 const SIZES = [["s", "Small"], ["m", "Medium"], ["l", "Large"]];
 const SKIP_SEC = 15;
+// what the narration does when a chapter ends: [setting, label, seconds of quiet]
+const TRANSITIONS = [["now", "Continue immediately", 0], ["2", "Pause 2 seconds", 2], ["3", "Pause 3 seconds", 3], ["5", "Pause 5 seconds", 5], ["stop", "Stop after every chapter", 0]];
+const MAX_DEFINE_WORDS = 6;
 const session = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random())).slice(0, 36);
 
 // 3725 -> "1h 2m", 400 -> "7 min", 30 -> "under a minute"
@@ -671,6 +706,9 @@ class Player {
     this.dur = new Map();
     this.spw = store.get(`spw:${this.engineName}`, 0.38);
     this.playing = false; this.run = 0; this.lastSave = 0; this.startAt = 0; this.sleep = null; this.dirty = false;
+    const tr = store.get("transition", "now");
+    this.transition = TRANSITIONS.some((t) => t[0] === tr) ? tr : "now";
+    this.defs = new Map(); this.sheet = null;   // answers already looked up, and the open definition sheet
     this.serverUpdated = book.position?.updated || 0;
     this.version = "s2|" + Object.keys(book.polished || {}).sort((a, b) => a - b).join(",");   // which text the sentence numbers refer to
     this.i = this.startPos();
@@ -679,12 +717,20 @@ class Player {
     this.show(this.i, false);
     this.bind();
     this.media();
+    this.syncPrefs();
+    if (this.autoplay) setTimeout(() => { if (player === this) this.play(); }, 0);   // arrived from a highlight: carry on listening
     if (book.polish?.state === "pending") {
       polishBook(book.id);
       this.flash("Gemini is tidying this book's text in the background. You'll hear it the next time you open the book.");
     }
   }
   startPos() {
+    const go = store.get(`goto:${this.book.id}`, null);
+    if (go) {   // a highlight was tapped in the list: go to it
+      store.set(`goto:${this.book.id}`, null);
+      this.autoplay = !!go.play; this.dirty = true;
+      return Math.min(Math.max(0, this.locate(go)), Math.max(0, this.n - 1));
+    }
     const local = store.get(`pos:${this.book.id}`), server = this.book.position;
     let saved = null;
     if (local && (!server || local.t / 1000 >= server.updated - 1)) saved = { i: local.i, ch: local.ch, f: local.f, v: local.v };
@@ -722,7 +768,7 @@ class Player {
     app.innerHTML = `<main class="reader size-${store.get("tsize", "m")}" id="reader">
       <a class="back ui" href="#/" aria-label="Your books">←</a>
       <button class="chap ui" id="chap" aria-label="Contents"></button>
-      <button class="top-right ui" id="toc" aria-label="Contents and bookmarks">Contents</button>
+      <button class="top-right ui" id="toc" aria-label="Contents and highlights">Contents</button>
       <div class="stage" id="stage"><p class="now" id="now" aria-live="polite"></p><p class="next" id="next" aria-hidden="true"></p></div>
       <div class="controls ui" id="controls">
         <input class="seek" id="seek" type="range" min="0" max="${Math.max(0, this.n - 1)}" step="1" aria-label="Position in the book">
@@ -734,12 +780,12 @@ class Player {
           <button class="play" id="play" aria-label="Play">${ICON.play}</button>
           <button class="icon" id="ffw" aria-label="Forward ${SKIP_SEC} seconds">${ICON.fwd}</button>
           <button class="txt" id="voice" aria-haspopup="true" aria-label="Voice and text size"></button>
-          <button class="icon" id="mark" aria-label="Bookmark this sentence">${ICON.mark}</button>
+          <button class="icon" id="mark" aria-label="Highlight this sentence">${ICON.mark}</button>
         </div>
         <p class="status" id="status" role="status"></p>
       </div>
       <div class="menu" id="menu" hidden></div>
-      <section class="panel" id="panel" hidden aria-label="Contents and bookmarks"></section>
+      <section class="panel" id="panel" hidden aria-label="Contents and highlights"></section>
     </main>`;
     const ids = ["reader", "now", "next", "chap", "toc", "seek", "chleft", "left", "sleep", "speed", "rew", "play", "ffw", "voice", "mark", "status", "menu", "panel", "stage"];
     this.el = Object.fromEntries(ids.map((k) => [k, $(`#${k}`)]));
@@ -774,7 +820,7 @@ class Player {
     if (this.sleep) this.el.sleep.textContent = this.sleep.mode === "chapter" ? "End of ch." : clock((this.sleep.until - Date.now()) / 1000);
   }
   markIcon() {
-    const on = this.marks.some((m) => m.sentence === this.i);
+    const on = this.marks.some((m) => this.covers(m, this.i));
     this.el.mark.innerHTML = on ? ICON.marked : ICON.mark;
     this.el.mark.setAttribute("aria-pressed", on);
   }
@@ -807,7 +853,12 @@ class Player {
       if (run !== this.run) return;
       const next = this.sents[this.i + 1];
       this.i++; this.dirty = true;
-      if (next && next.c !== this.sents[this.i - 1].c && !(await this.wait(1200 / this.rate, run))) return;   // a breath between chapters
+      if (next && next.c !== this.sents[this.i - 1].c) {   // the last sentence of a chapter has been heard in full
+        if (this.sleep?.mode === "chapter") { this.show(this.i, false); this.sleepDone(); return; }
+        if (this.transition === "stop") { this.show(this.i, false); this.pause(); this.flash("End of the chapter"); return; }
+        const quiet = (TRANSITIONS.find((t) => t[0] === this.transition) || [0, 0, 0])[2];
+        if (quiet && !(await this.wait(quiet * 1000, run))) return;   // a pause that manual moves, pause and closing all cancel
+      }
     }
     if (this.i >= this.n) { this.i = this.n - 1; this.setPlaying(false); this.el.next.textContent = ""; this.status("The end."); this.save(true); }
   }
@@ -893,6 +944,7 @@ class Player {
       m.innerHTML = `<p class="mh">Storytellers</p>${VOICES.filter((x) => x[3]).map(row).join("")}
         <p class="mh">Clear voices</p>${VOICES.filter((x) => !x[3]).map(row).join("")}
         <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>
+        <p class="mh">Between chapters</p>${TRANSITIONS.map(([k, l]) => `<button data-tr="${k}" class="${this.transition === k ? "on" : ""}">${l}</button>`).join("")}
         <p class="mh">Text size</p><div class="sizes">${SIZES.map(([k, l]) => `<button data-size="${k}" class="${size === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
     } else {
       const on = this.sleep;
@@ -918,6 +970,23 @@ class Player {
     this.el.reader.classList.remove("size-s", "size-m", "size-l"); this.el.reader.classList.add(`size-${k}`);
     this.el.menu.querySelectorAll("[data-size]").forEach((b) => b.classList.toggle("on", b.dataset.size === k));
   }
+  setTransition(v) {
+    if (!TRANSITIONS.some((t) => t[0] === v)) return;
+    this.transition = v; const t = Date.now() / 1000;
+    store.set("transition", v); store.set("transition_t", t);
+    this.el.menu.querySelectorAll("[data-tr]").forEach((b) => b.classList.toggle("on", b.dataset.tr === v));
+    api("/api/prefs", { method: "PUT", json: { transition: v, t } }).catch(() => {});   // other devices pick it up
+  }
+  async syncPrefs() {   // the newest choice wins, wherever it was made
+    try {
+      const p = await api("/api/prefs"), mine = store.get("transition_t", 0);
+      if (TRANSITIONS.some((t) => t[0] === p.transition) && (p.t || 0) > mine) {
+        this.transition = p.transition; store.set("transition", p.transition); store.set("transition_t", p.t);
+      } else if (mine > (p.t || 0)) {
+        api("/api/prefs", { method: "PUT", json: { transition: this.transition, t: mine } }).catch(() => {});
+      }
+    } catch { /* offline: keep this device's choice */ }
+  }
   setSleep(v) {
     this.el.menu.hidden = true;
     if (v === "off") { this.sleep = null; this.el.sleep.textContent = "Sleep"; this.flash("Sleep timer off"); return; }
@@ -932,24 +1001,117 @@ class Player {
     this.status("Sleep timer: paused. Sleep well.");
   }
 
-  // ---------------------------------------------------------------- bookmarks
-  async toggleMark() {
+  // ---------------------------------------------------------------- highlights
+  covers(m, i) { return i >= m.sentence && i <= (m.end_sentence >= 0 ? m.end_sentence : m.sentence); }
+  whole(m) { return m.end_sentence < 0 && !m.start_off && m.end_off < 0; }
+  locate(m) {   // where a highlight is in this text: the saved sentence number, or by its words if the text was tidied since
+    const sample = String(m.text || "").slice(0, 40), has = (k) => !sample || (this.sents[k]?.t || "").includes(sample);
+    if (m.sentence < this.n && has(m.sentence)) return m.sentence;
+    const lo = m.ch >= 0 && this.starts[m.ch] != null ? this.starts[m.ch] : 0, hi = m.ch >= 0 && this.ends[m.ch] != null ? this.ends[m.ch] : this.n;
+    for (let k = lo; k < hi; k++) if (has(k)) return k;
+    for (let k = 0; k < this.n; k++) if (has(k)) return k;
+    return Math.min(m.sentence || 0, Math.max(0, this.n - 1));
+  }
+  async toggleMark() {   // the highlight button: the sentence being read
     if (!this.n) return;
-    const i = this.i, have = this.marks.find((m) => m.sentence === i);
+    const i = this.i, have = this.marks.find((m) => m.sentence === i && this.whole(m));
     try {
       if (have) {
         await api(`/api/bookmarks/${have.id}`, { method: "DELETE" });
-        this.marks = this.marks.filter((m) => m !== have); this.flash("Bookmark removed");
-      } else {
-        const r = await api(`/api/books/${this.book.id}/bookmarks`, { json: { sentence: i, text: this.sents[i].t.slice(0, 1000), chapter: this.chapters[this.sents[i].c]?.title || "" } });
-        if (!r.duplicate) this.marks.push({ id: r.id, sentence: i, text: this.sents[i].t, chapter: this.chapters[this.sents[i].c]?.title || "", note: "", created: Date.now() / 1000 });
-        this.marks.sort((a, b) => a.sentence - b.sentence); this.flash("Bookmarked");
-      }
+        this.marks = this.marks.filter((m) => m !== have); this.flash("Highlight removed");
+      } else await this.addHighlight({ sentence: i, text: this.sents[i].t });
     } catch (e) { this.flash(e.message); }
     this.markIcon();
   }
+  async addHighlight({ sentence, text, end_sentence = -1, start_off = 0, end_off = -1 }) {
+    const c = this.sents[sentence].c;
+    const body = { sentence, end_sentence, text: text.slice(0, 4000), chapter: this.chapters[c]?.title || "", ch: c, start_off, end_off };
+    const r = await api(`/api/books/${this.book.id}/bookmarks`, { json: body });
+    if (r.duplicate) { this.flash("Already highlighted"); return; }
+    this.marks.push({ id: r.id, book_id: this.book.id, note: "", created: Date.now() / 1000, ...body });
+    this.flash("Highlighted"); this.markIcon();
+  }
 
-  // ---------------------------------------------------------------- contents + bookmarks panel
+  // ---------------------------------------------------------------- tap a word to define it
+  selectionIn() {
+    const s = getSelection();
+    return s && !s.isCollapsed && this.el.now.contains(s.anchorNode) && this.el.now.contains(s.focusNode) ? s : null;
+  }
+  wordAt(x, y) {   // the word under a tap, if the tap really is on it
+    const tn = this.el.now.firstChild;
+    if (!tn || tn.nodeType !== 3) return null;
+    let node, off;
+    if (document.caretPositionFromPoint) { const p = document.caretPositionFromPoint(x, y); node = p?.offsetNode; off = p?.offset; }
+    else if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(x, y); node = r?.startContainer; off = r?.startOffset; }
+    if (node !== tn) return null;
+    const t = tn.data, inWord = /[\p{L}\p{N}'\u2019-]/u, edge = /['\u2019-]/;
+    let a = off, b = off;
+    while (a > 0 && inWord.test(t[a - 1])) a--;
+    while (b < t.length && inWord.test(t[b])) b++;
+    while (a < b && edge.test(t[a])) a++;
+    while (b > a && edge.test(t[b - 1])) b--;
+    if (a >= b) return null;
+    const rg = document.createRange(); rg.setStart(tn, a); rg.setEnd(tn, b);
+    const near = [...rg.getClientRects()].some((r) => x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4);
+    return near ? { word: t.slice(a, b), start: a, end: b } : null;
+  }
+  pickedPassage() {   // words selected inside the sentence on screen
+    const s = this.selectionIn(), tn = this.el.now.firstChild;
+    if (!s || !tn || tn.nodeType !== 3) return null;
+    const r = s.getRangeAt(0);
+    if (r.startContainer !== tn || r.endContainer !== tn) return null;
+    let a = r.startOffset, b = r.endOffset;
+    while (a < b && /\s/.test(tn.data[a])) a++;
+    while (b > a && /\s/.test(tn.data[b - 1])) b--;
+    return a < b ? { word: tn.data.slice(a, b), start: a, end: b, selected: true } : null;
+  }
+  openDefine(sel) {
+    this.sheet = { ...sel, i: this.i, sentence: this.sents[this.i].t };
+    if (sel.word.trim().split(/\s+/).length > MAX_DEFINE_WORDS) return this.renderSheet("long");
+    this.lookup();
+  }
+  async lookup() {
+    const sh = this.sheet, key = sh.word.trim().toLowerCase().replace(/^\W+|\W+$/g, "") + "|" + sh.sentence;
+    if (this.defs.has(key)) return this.renderSheet("ok", this.defs.get(key));
+    this.renderSheet("loading");
+    this.defCtl?.abort();
+    const ctl = (this.defCtl = new AbortController());
+    try {   // its own request: the narration never waits for it
+      const d = await api("/api/define", { json: { word: sh.word, sentence: sh.sentence, lang: "en" }, signal: ctl.signal });
+      this.defs.set(key, d);
+      if (this.sheet === sh) this.renderSheet("ok", d);
+    } catch (e) { if (!ctl.signal.aborted && this.sheet === sh) this.renderSheet("error", e.message); }
+  }
+  renderSheet(state, d = {}) {
+    let el = $("#sheet");
+    if (!el) { el = document.createElement("div"); el.id = "sheet"; el.className = "sheet"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "Definition"); this.el.reader.appendChild(el); el.onclick = (ev) => this.sheetClick(ev); }
+    const sh = this.sheet, p = (c, t) => (t ? `<p class="${c}">${esc(t)}</p>` : "");
+    const act = (k, t) => `<button data-act="${k}">${t}</button>`;
+    let body;
+    if (state === "ok") body = `${p("sp", [d.pronunciation, d.part_of_speech].filter(Boolean).join(" · "))}${p("sd", d.definition)}${d.contextual_meaning ? `<p class="sc">Here: ${esc(d.contextual_meaning)}</p>` : ""}${p("se", d.example)}`;
+    else if (state === "loading") body = `<p class="sd">Looking it up…</p>`;
+    else if (state === "long") body = `<p class="sd">Pick up to ${MAX_DEFINE_WORDS} words to look one up.</p>`;
+    else body = `<p class="sd">${esc(d && typeof d === "string" ? d : "Couldn't look that up.")}</p>`;
+    el.innerHTML = `<p class="sw">${esc(state === "ok" && d.word ? d.word : sh.word.trim())}</p>${body}
+      <p class="sa">${state === "error" ? act("retry", "Try again") : ""}${sh.selected ? act("hl", "Highlight") : ""}</p>`;
+  }
+  async sheetClick(ev) {
+    const b = ev.target.closest("button"), sh = this.sheet;
+    if (!b || !sh) return;
+    if (b.dataset.act === "retry") return this.lookup();
+    if (b.dataset.act === "hl") {
+      this.closeSheet();
+      try { await this.addHighlight({ sentence: sh.i, text: sh.sentence.slice(sh.start, sh.end), start_off: sh.start, end_off: sh.end }); }
+      catch (e) { this.flash(e.message); }
+    }
+  }
+  closeSheet() {
+    this.defCtl?.abort(); this.sheet = null;
+    $("#sheet")?.remove();
+    getSelection()?.removeAllRanges();
+  }
+
+  // ---------------------------------------------------------------- contents + highlights panel
   openPanel(tab = "contents") {
     const p = this.el.panel;
     this.tab = tab;
@@ -967,16 +1129,16 @@ class Player {
       }).join("")}</ol>`;
     } else {
       body = this.marks.length ? `<ul class="marks">${this.marks.map((m) => {
-        const k = this.sents[m.sentence]?.c ?? 0;
-        return `<li data-id="${m.id}"><button class="go" data-s="${m.sentence}">
-          <span class="mm">Chapter ${String(k + 1).padStart(2, "0")} · ${clock(this.secondsBetween(0, Math.min(m.sentence, this.n)))}</span>
+        const at = this.locate(m), k = this.sents[at]?.c ?? 0;
+        return `<li data-id="${m.id}"><button class="go" data-s="${at}">
+          <span class="mm">${esc(m.chapter || `Chapter ${String(k + 1).padStart(2, "0")}`)}</span>
           <span class="q">“${esc(m.text.length > 160 ? m.text.slice(0, 157) + "…" : m.text)}”</span></button>
           <span class="note">${m.note ? `<span class="nt">${esc(m.note)}</span>` : ""}</span>
-          <span class="acts"><span class="mm">${ago(m.created)}</span><button class="lnk" data-note="${m.id}">${m.note ? "Edit note" : "Add note"}</button><button class="lnk" data-del-mark="${m.id}" aria-label="Delete bookmark">Delete</button></span></li>`;
-      }).join("")}</ul>` : `<p class="empty">No bookmarks yet. Tap the bookmark button while listening to save the sentence you're hearing.</p>`;
+          <span class="acts"><span class="mm">${ago(m.created)}</span><button class="lnk" data-note="${m.id}">${m.note ? "Edit note" : "Add note"}</button><button class="lnk" data-del-mark="${m.id}" aria-label="Delete highlight">Delete</button></span></li>`;
+      }).join("")}</ul>` : `<p class="empty">No highlights yet. Tap the highlight button to keep the sentence you're hearing, or select some words.</p>`;
     }
     p.innerHTML = `<header><div class="tabs"><button data-tab="contents" class="${tab === "contents" ? "on" : ""}">Contents</button>
-      <button data-tab="marks" class="${tab === "marks" ? "on" : ""}">Bookmarks${this.marks.length ? ` · ${this.marks.length}` : ""}</button></div>
+      <button data-tab="marks" class="${tab === "marks" ? "on" : ""}">Highlights${this.marks.length ? ` · ${this.marks.length}` : ""}</button></div>
       <button class="close" data-close aria-label="Close">×</button></header>
       <p class="sub">${esc(this.book.title)}${tab === "contents" ? ` · ${this.chapters.length} chapters · ${dur(this.secondsBetween(0, this.n) / this.rate)}` : ""}${this.polishNote()}</p>${body}`;
     p.hidden = false;
@@ -997,7 +1159,7 @@ class Player {
     if (b.dataset.close != null) return this.closePanel();
     if (b.dataset.tab) return this.openPanel(b.dataset.tab);
     if (b.dataset.ch) { this.closePanel(); return this.seek(this.starts[+b.dataset.ch]); }
-    if (b.dataset.s) { this.closePanel(); return this.seek(+b.dataset.s); }
+    if (b.dataset.s) { this.closePanel(); this.seek(+b.dataset.s, false); return this.play(); }
     if (b.dataset.delMark) {
       await api(`/api/bookmarks/${b.dataset.delMark}`, { method: "DELETE" }).catch(() => {});
       this.marks = this.marks.filter((m) => String(m.id) !== b.dataset.delMark); this.markIcon(); return this.openPanel("marks");
@@ -1083,6 +1245,7 @@ class Player {
       if (!b) return;
       if (b.dataset.v) this.chooseVoice(b.dataset.v);
       else if (b.dataset.size) this.textSize(b.dataset.size);
+      else if (b.dataset.tr) this.setTransition(b.dataset.tr);
       else if (b.dataset.sleep) this.setSleep(b.dataset.sleep === "chapter" || b.dataset.sleep === "off" ? b.dataset.sleep : +b.dataset.sleep);
     };
     e.reader.addEventListener("click", (ev) => { if (touch && e.reader.classList.contains("idle") && !ev.target.closest("#stage")) this.wakeUi(); });
@@ -1092,9 +1255,25 @@ class Player {
       if (s) { e.chap.textContent = this.chapters[s.c]?.title || ""; e.left.textContent = `${Math.floor((100 * i) / Math.max(1, this.n - 1))}%`; }
     };
     e.seek.onchange = () => this.seek(+e.seek.value);
-    e.stage.onclick = () => { if (touch) { const hid = e.reader.classList.contains("idle"); this.idle(!hid); if (hid) this.wakeUi(); } else this.toggle(); };
+    e.now.addEventListener("click", (ev) => {   // tap a word: what does it mean here?
+      if (ev.defined || this.selectionIn()) return;
+      const w = this.wordAt(ev.clientX, ev.clientY);
+      if (!w) return;
+      ev.defined = true;   // the stage must not take this tap as play/pause
+      this.openDefine({ ...w, selected: false });
+    });
+    e.reader.addEventListener("click", (ev) => {   // with the sheet open, a tap anywhere else only closes it
+      if (this.sheet && !ev.target.closest("#sheet")) { this.closeSheet(); ev.stopPropagation(); ev.preventDefault(); }
+    }, true);
+    this.onSel = () => {   // words selected on screen: define them, or highlight them
+      clearTimeout(this.selT);
+      this.selT = setTimeout(() => { const w = this.pickedPassage(); if (w && !this.sheet) this.openDefine(w); }, 450);
+    };
+    document.addEventListener("selectionchange", this.onSel);
+    e.stage.onclick = (ev) => { if (ev.defined) return; if (touch) { const hid = e.reader.classList.contains("idle"); this.idle(!hid); if (hid) this.wakeUi(); } else this.toggle(); };
     this.onKey = (ev) => {
       if (ev.target.closest && ev.target.closest("input,textarea")) return;
+      if (ev.key === "Escape" && this.sheet) { this.closeSheet(); return; }
       if (!e.panel.hidden) { if (ev.key === "Escape") this.closePanel(); return; }
       if (ev.key === " " || ev.key === "k") { ev.preventDefault(); this.toggle(); }
       else if (ev.key === "ArrowRight") { ev.preventDefault(); ev.shiftKey ? this.chapter(1) : this.seek(this.i + 1); }
@@ -1128,6 +1307,8 @@ class Player {
     this.ms?.destroy(); this.system?.stop();
     if (this.lock) this.lock.release();
     clearTimeout(this.idleT);
+    this.defCtl?.abort(); clearTimeout(this.selT);
+    document.removeEventListener("selectionchange", this.onSel);
     removeEventListener("keydown", this.onKey);
     removeEventListener("pointermove", this.onMove);
     removeEventListener("click", this.onDoc);

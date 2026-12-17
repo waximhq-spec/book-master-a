@@ -90,3 +90,9 @@ tests/
 - Sync is per sentence, not per word.
 - The Microsoft voices offered are English. Device voices follow your operating system's languages.
 - The Microsoft voices need an internet connection and depend on a service Microsoft doesn't officially offer to developers.
+
+## Chapter pause, word meanings, highlights
+
+- **Between chapters** (voice menu): continue immediately (default), pause 2/3/5 seconds, or stop after every chapter. Synced across devices through `/api/prefs`.
+- **Tap a word** to see what it means in its sentence (select up to six words for a phrase). Gemini is called by the server only (`/api/define`), with the word and its sentence, and every answer is cached in the `definitions` table.
+- **Highlights** replace bookmarks: the highlight button keeps the sentence being read, selecting words keeps just those words. Everything is listed under Contents → Highlights, and across all books on the `#/highlights` page, where tapping one opens the book there and listens on.

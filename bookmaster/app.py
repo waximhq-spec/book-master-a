@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, ingest, polish, tts
+from . import db, define, ingest, polish, tts
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 STATIC = Path(__file__).parent / "static"
@@ -187,15 +187,22 @@ def edit_book(book_id: int, req: BookEdit):
 # ---------------------------------------------------------------- bookmarks
 
 class BookmarkReq(BaseModel):
+    """A highlight: one sentence, several, or part of one. Offsets are characters into the first / last sentence."""
     sentence: int = Field(ge=0)
-    text: str = Field(min_length=1, max_length=1000)
+    end_sentence: int = Field(-1, ge=-1)            # -1: just the one sentence
+    text: str = Field(min_length=1, max_length=4000)
     chapter: str = Field("", max_length=200)
+    ch: int = Field(-1, ge=-1)
+    start_off: int = Field(0, ge=0)
+    end_off: int = Field(-1, ge=-1)
     note: str = Field("", max_length=1000)
 
 
+HL_COLS = "id, book_id, sentence, end_sentence, text, chapter, ch, start_off, end_off, note, created"
+
+
 def bookmark_rows(c, book_id: int) -> list[dict]:
-    return [dict(r) for r in c.execute("SELECT id, sentence, text, chapter, note, created FROM bookmarks "
-                                       "WHERE book_id=? ORDER BY sentence", (book_id,))]
+    return [dict(r) for r in c.execute(f"SELECT {HL_COLS} FROM bookmarks WHERE book_id=? ORDER BY created, id", (book_id,))]
 
 
 @app.get("/api/books/{book_id}/bookmarks")
@@ -205,16 +212,40 @@ def bookmarks(book_id: int):
         return bookmark_rows(c, book_id)
 
 
+@app.get("/api/highlights")
+def all_highlights():
+    """Every highlight in every book, oldest first, with the book each belongs to."""
+    with conn() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT h.id, h.book_id, b.title AS book, h.sentence, h.end_sentence, h.text, h.chapter, h.ch, h.note, h.created "
+            "FROM bookmarks h JOIN books b ON b.id=h.book_id ORDER BY h.created, h.id")]
+
+
 @app.post("/api/books/{book_id}/bookmarks")
 def add_bookmark(book_id: int, req: BookmarkReq):
+    if req.end_sentence != -1 and req.end_sentence < req.sentence:
+        raise HTTPException(422, "a highlight can't end before it starts")
+    if req.end_sentence in (-1, req.sentence) and req.end_off != -1 and req.end_off <= req.start_off:
+        raise HTTPException(422, "a highlight can't end before it starts")
     with conn() as c:
         get_book(c, book_id)
-        old = c.execute("SELECT id FROM bookmarks WHERE book_id=? AND sentence=?", (book_id, req.sentence)).fetchone()
+        where = "book_id=? AND sentence=? AND end_sentence=? AND start_off=?"
+        key = (book_id, req.sentence, req.end_sentence, req.start_off)
+        old = c.execute(f"SELECT id FROM bookmarks WHERE {where}", key).fetchone()
         if old:
             return {"id": old["id"], "duplicate": True}
-        cur = c.execute("INSERT INTO bookmarks(book_id, sentence, text, chapter, note, created) VALUES (?,?,?,?,?,?)",
-                        (book_id, req.sentence, req.text, req.chapter, req.note, db.now()))
-        c.commit()
+        try:
+            cur = c.execute("INSERT INTO bookmarks(book_id, sentence, end_sentence, text, chapter, ch, start_off, end_off, note, created) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (book_id, req.sentence, req.end_sentence, req.text, req.chapter, req.ch, req.start_off, req.end_off,
+                             req.note.strip(), db.now()))
+            c.commit()
+        except Exception:  # noqa: BLE001  two taps at once: the unique index let one through
+            c.rollback()
+            old = c.execute(f"SELECT id FROM bookmarks WHERE {where}", key).fetchone()
+            if old:
+                return {"id": old["id"], "duplicate": True}
+            raise
         return {"id": cur.lastrowid, "duplicate": False}
 
 
@@ -238,6 +269,79 @@ def delete_bookmark(bookmark_id: int):
         c.execute("DELETE FROM bookmarks WHERE id=?", (bookmark_id,))
         c.commit()
         return {"ok": True}
+
+
+PREF_CHOICES = {"transition": {"now", "2", "3", "5", "stop"}}
+
+
+class PrefsReq(BaseModel):
+    transition: str | None = None
+    t: float = 0
+
+
+def _read_prefs(c) -> dict:
+    r = c.execute("SELECT value FROM settings WHERE key='PREFS'").fetchone()
+    return db.loads(r["value"], {}) if r else {}
+
+
+@app.get("/api/prefs")
+def get_prefs():
+    """Listening settings kept on the server so every device agrees. Only the keys above, never the other settings rows."""
+    with conn() as c:
+        p = _read_prefs(c)
+    return {k: p[k] for k in (*PREF_CHOICES, "t") if k in p}
+
+
+@app.put("/api/prefs")
+def put_prefs(req: PrefsReq):
+    if req.transition is not None and req.transition not in PREF_CHOICES["transition"]:
+        raise HTTPException(422, "unknown chapter transition")
+    with conn() as c:
+        p = _read_prefs(c)
+        if req.transition is not None:
+            p["transition"] = req.transition
+        p["t"] = req.t or db.now()
+        value = json.dumps(p)
+        if c.execute("SELECT 1 FROM settings WHERE key='PREFS'").fetchone():
+            c.execute("UPDATE settings SET value=? WHERE key='PREFS'", (value,))
+        else:
+            c.execute("INSERT INTO settings(key, value) VALUES ('PREFS', ?)", (value,))
+        c.commit()
+    return {k: p[k] for k in (*PREF_CHOICES, "t") if k in p}
+
+
+class DefineReq(BaseModel):
+    word: str = Field(min_length=1, max_length=120)
+    sentence: str = Field("", max_length=1200)
+    lang: str = Field("en", max_length=12)
+
+
+@app.post("/api/define")
+def define_word(req: DefineReq):
+    word = define.normalize(req.word)
+    if not word or len(word.split()) > define.MAX_WORDS:
+        raise HTTPException(422, f"tap a word or a phrase of up to {define.MAX_WORDS} words")
+    key = define.cache_key(word, req.lang, req.sentence)
+    with conn() as c:                      # let go of the connection before the slow call to Gemini
+        hit = c.execute("SELECT data FROM definitions WHERE key=?", (key,)).fetchone()
+        creds = None if hit else polish.credentials(c)
+    if hit:
+        return {**db.loads(hit["data"], {}), "cached": True}
+    if not creds:
+        raise HTTPException(503, "Gemini isn't set up for this app yet")
+    try:
+        out = define.ask(creds[0], creds[1], req.word.strip(), req.sentence.strip())
+    except define.DefineError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    with conn() as c:
+        if not c.execute("SELECT 1 FROM definitions WHERE key=?", (key,)).fetchone():
+            try:
+                c.execute("INSERT INTO definitions(key, word, lang, data, created) VALUES (?,?,?,?,?)",
+                          (key, word, req.lang, json.dumps(out), db.now()))
+                c.commit()
+            except Exception:  # noqa: BLE001  the cache is a convenience; a lost race or write is no reason to fail
+                c.rollback()
+    return {**out, "cached": False}
 
 
 @app.delete("/api/books/{book_id}")
