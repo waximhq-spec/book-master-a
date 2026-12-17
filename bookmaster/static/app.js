@@ -818,6 +818,7 @@ class Player {
     this.el.reader.classList.toggle("playing", on);
     if (!on) { clearTimeout(this.idleT); this.idle(false); } else this.wakeUi();
     if ("mediaSession" in navigator) navigator.mediaSession.playbackState = on ? "playing" : "paused";
+    try { window.BMApp?.playing(on); } catch { /* only exists inside the Android app */ }
     clearInterval(this.ticker);
     if (on) this.ticker = setInterval(() => this.tick(), 1000);
     this.wake();

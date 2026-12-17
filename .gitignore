@@ -5,3 +5,7 @@ __pycache__/
 *.pyc
 .venv/
 tests/shots/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
