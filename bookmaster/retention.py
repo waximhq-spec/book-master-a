@@ -127,6 +127,7 @@ def answer(con, question_id: int, choice: int) -> dict:
 
 def revision_notes(con, book_id: int) -> str:
     """Condensed notes compiled from the cached analysis, as markdown."""
+    from .analysis import _text as _txt
     b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     ov = db.loads(b["overview"], {}) or {}
     out = [f"# {b['title']}" + (f" — {b['author']}" if b["author"] else ""), ""]
@@ -149,7 +150,7 @@ def revision_notes(con, book_id: int) -> str:
             out += ["**Evidence & examples**"] + [f"- ({x.get('kind', '')}) {x.get('description', '')} ({x.get('ref', '')})"
                                                  for x in a["evidence"]] + [""]
         if a.get("takeaways"):
-            out += ["**Takeaways**"] + [f"- {t}" for t in a["takeaways"]] + [""]
+            out += ["**Takeaways**"] + [f"- {_txt(t)}" for t in a["takeaways"]] + [""]
     return "\n".join(out)
 
 

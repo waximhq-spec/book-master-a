@@ -24,9 +24,23 @@ async function api(path, opts = {}) {
 function toast(msg) {
   if (/API key|AI model set/i.test(msg)) msg = "Add your API key first: click “Set up AI model” at the top right"; const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3500); }
 
+// Model output can be a plain string or an object such as {text, ref}: turn it into text.
+const TEXT_KEYS = ["text", "point", "takeaway", "detail", "content", "statement", "description", "summary", "claim"];
+function txt(x) {
+  if (x == null) return "";
+  if (typeof x === "string") return x;
+  if (Array.isArray(x)) return x.map(txt).join(" ");
+  if (typeof x === "object") {
+    const k = TEXT_KEYS.find((k) => x[k]);
+    const body = k ? txt(x[k]) : Object.entries(x).filter(([k, v]) => k !== "ref" && k !== "basis" && typeof v === "string").map(([, v]) => v).join(" ");
+    const r = typeof x.ref === "string" ? x.ref.trim() : "";
+    return body && r && !body.includes(r) ? `${body} (${r})` : body;
+  }
+  return String(x);
+}
 // Inline markup: escape first, then bold, location refs and provenance tags.
 function inline(s) {
-  return esc(s)
+  return esc(txt(s))
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
     .replace(/\[(Book)\]/g, '<span class="tag book">Book</span>')
     .replace(/\[(Implied)\]/g, '<span class="tag implied">Implied</span>')

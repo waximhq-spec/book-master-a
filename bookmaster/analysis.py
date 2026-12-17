@@ -103,12 +103,35 @@ def _merge(parts: list[dict]) -> dict:
     return out
 
 
+_TEXT_KEYS = ("text", "point", "takeaway", "detail", "content", "statement", "description", "summary", "claim")
+
+
+def _text(x) -> str:
+    """Turn a model value into one plain sentence, keeping any page/location ref."""
+    if x is None:
+        return ""
+    if isinstance(x, str):
+        return x.strip()
+    if isinstance(x, dict):
+        body = next((str(x[k]).strip() for k in _TEXT_KEYS if x.get(k)), "")
+        if not body:
+            body = " ".join(str(v).strip() for k, v in x.items() if k not in ("ref", "basis") and isinstance(v, str))
+        r = str(x.get("ref") or "").strip()
+        return f"{body} ({r})" if body and r and r not in body else body
+    if isinstance(x, list):
+        return " ".join(_text(v) for v in x).strip()
+    return str(x).strip()
+
+
 def _clean(a: dict) -> dict:
     for k in LIST_KEYS:
         if not isinstance(a.get(k), list):
             a[k] = []
     for k in ("thesis", "explanation", "ai_interpretation"):
-        a[k] = str(a.get(k) or "")
+        a[k] = _text(a.get(k))
+    # These lists should hold plain sentences, but models sometimes return objects.
+    for k in ("takeaways", "details"):
+        a[k] = [t for t in (_text(x) for x in a[k]) if t]
     good = []
     for q in a["quiz"]:
         try:
