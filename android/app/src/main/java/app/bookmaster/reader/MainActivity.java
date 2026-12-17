@@ -106,8 +106,11 @@ public class MainActivity extends Activity {
                 c.setConnectTimeout(8000); c.setReadTimeout(8000);
                 c.setRequestProperty("Accept", "application/vnd.github+json");
                 java.io.InputStream in = c.getInputStream();
-                String body = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                for (int n; (n = in.read(chunk)) > 0; ) buf.write(chunk, 0, n);
                 in.close();
+                String body = buf.toString("UTF-8");
                 java.util.regex.Matcher m = java.util.regex.Pattern.compile("build (\\d+)").matcher(new org.json.JSONObject(body).optString("body"));
                 if (!m.find()) return;
                 int latest = Integer.parseInt(m.group(1));
