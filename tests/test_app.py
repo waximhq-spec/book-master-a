@@ -210,3 +210,63 @@ def test_voice_lists_match():
     in_js = re.findall(r'\["(en-[A-Z]{2}-\w+Neural)"', js)
     assert in_js == list(tts.VOICES) and in_js[0] == tts.DEFAULT_VOICE
     assert client.get("/api/voices").json()["default"] == tts.DEFAULT_VOICE
+
+
+def test_bookmarks_crud():
+    j = add("bm-1", "text", [{"label": "1", "text": PROSE * 10}])
+    url = f"/api/books/{j['id']}/bookmarks"
+    r = client.post(url, json={"sentence": 7, "text": "It is what they say it is.", "chapter": "Part 1"})
+    assert r.status_code == 200 and r.json()["duplicate"] is False
+    bid = r.json()["id"]
+    assert client.post(url, json={"sentence": 7, "text": "again"}).json() == {"id": bid, "duplicate": True}
+    client.post(url, json={"sentence": 2, "text": "Earlier one."})
+    rows = client.get(url).json()
+    assert [b["sentence"] for b in rows] == [2, 7] and rows[1]["chapter"] == "Part 1"
+    assert client.patch(f"/api/bookmarks/{bid}", json={"note": "  great line "}).status_code == 200
+    assert next(b for b in client.get(url).json() if b["id"] == bid)["note"] == "great line"
+    assert client.delete(f"/api/bookmarks/{bid}").status_code == 200
+    assert [b["sentence"] for b in client.get(url).json()] == [2]
+    client.delete(f"/api/books/{j['id']}")
+    assert client.get(url).status_code == 404
+
+
+def test_position_details_and_continue_listening():
+    a = add("cl-a", "text", [{"label": "1", "text": PROSE * 10}], title="Book A")
+    b = add("cl-b", "text", [{"label": "1", "text": PROSE * 10}], title="Book B")
+    client.put(f"/api/books/{a['id']}/position", json={"sentence": 3, "total": 10, "chapter": "Part 1", "left": 600, "session": "s1"})
+    r = client.put(f"/api/books/{b['id']}/position", json={"sentence": 5, "total": 10, "chapter": "Part 1", "left": 300, "session": "s2"})
+    assert r.json()["updated"] > 0
+    pos = client.get(f"/api/books/{b['id']}/position").json()["position"]
+    assert pos["sentence"] == 5 and pos["session"] == "s2" and pos["left"] == 300
+    books = {x["id"]: x for x in client.get("/api/books").json()}
+    assert books[b["id"]]["listened"] >= books[a["id"]]["listened"]
+    assert books[b["id"]]["chapter"] == "Part 1" and books[b["id"]]["left"] == 300
+
+
+def test_edit_title_and_author():
+    j = add("edit-1", "text", [{"label": "1", "text": PROSE * 10}], title="wrong_title")
+    assert client.patch(f"/api/books/{j['id']}", json={"title": " Zag ", "author": "Marty Neumeier"}).status_code == 200
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert (b["title"], b["author"]) == ("Zag", "Marty Neumeier")
+    assert client.patch(f"/api/books/{j['id']}", json={"title": ""}).status_code == 422
+
+
+def test_old_database_gets_new_column(tmp_path, monkeypatch):
+    """A library created before positions had an info column (like the live one) is upgraded on start."""
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE positions (book_id INTEGER PRIMARY KEY, sentence INTEGER NOT NULL DEFAULT 0, "
+                "total INTEGER NOT NULL DEFAULT 0, updated DOUBLE PRECISION NOT NULL)")
+    con.execute("INSERT INTO positions VALUES (1, 4, 10, 1.0)")
+    con.commit()
+    con.close()
+    if db.is_postgres():
+        return
+    monkeypatch.setattr(db.config, "db_path", lambda: path)
+    monkeypatch.setattr(db, "_ready", False)
+    c = db.connect()
+    cols = [r[1] for r in c.execute("PRAGMA table_info(positions)")]
+    assert "info" in cols and c.execute("SELECT info FROM positions").fetchone()[0] == "{}"
+    c.close()
+    monkeypatch.setattr(db, "_ready", False)

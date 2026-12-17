@@ -294,6 +294,138 @@ def main():
             check(p3.text_content("#voice") == "Device" and "isn't answering" in p3.text_content("#status"),
                   f"Microsoft voice down -> device voice reads ({p3.text_content('#status')!r})")
 
+            # ---- new features: contents, skip, sleep timer, bookmarks, time left, text size, sync, library
+            ctx4 = br.new_context(viewport={"width": 1280, "height": 800})
+            ctx4.add_init_script(RECORD_PLAY)
+            ctx4.route("**/api/tts", lambda route: fake_voice(route, []))
+            p4 = ctx4.new_page()
+            p4.on("pageerror", lambda e: errors.append(str(e)))
+            p4.goto(base + "/")
+            p4.wait_for_selector(".books li a")
+            p4.click("text=Zag Test EPUB3")
+            p4.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            p4.evaluate("player.seek(player.starts[1] + 1, false)")
+            # contents
+            p4.click("#toc")
+            p4.wait_for_selector("#panel:not([hidden]) .toc")
+            titles = p4.eval_on_selector_all(".toc .tt", "els => els.map(e => e.textContent)")
+            check(titles == ["Contents", "Chapter One", "Chapter Two"], f"contents lists the chapters ({titles})")
+            check(p4.text_content(".toc li.cur .tt") == "Chapter One", "current chapter is highlighted")
+            p4.wait_for_timeout(500)
+            p4.screenshot(path=str(SHOTS / "contents.png"))
+            p4.click(".toc li:nth-child(3) button")
+            check(p4.is_hidden("#panel") and p4.text_content("#chap") == "Chapter Two" and p4.text_content("#now") == "Chapter Two",
+                  "choosing a chapter jumps there and closes the list")
+            p4.click("#toc")
+            check(p4.text_content(".toc li:nth-child(2) .pc") == "✓", "finished chapters get a check mark")
+            p4.click("[data-close]")
+            # time left
+            check("left in chapter" in p4.text_content("#chleft") and " left · done " in p4.text_content("#left"),
+                  f"time left shown ({p4.text_content('#chleft')!r} / {p4.text_content('#left')!r})")
+            # skip 15 s along the timeline
+            p4.evaluate("player.seek(12, false)")
+            p4.click("#rew")
+            back_i = p4.evaluate("player.i")
+            p4.click("#ffw")
+            fwd_i = p4.evaluate("player.i")
+            check(back_i < 12 and fwd_i > back_i, f"−15 s goes back, +15 s goes forward (12 → {back_i} → {fwd_i})")
+            # bookmarks
+            p4.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Mr. Smith')), false)")
+            p4.click("#mark")
+            p4.wait_for_function("document.querySelector('#mark').getAttribute('aria-pressed') === 'true'")
+            check("Bookmarked" in p4.text_content("#status"), "bookmark saved")
+            p4.click("#toc")
+            p4.click("[data-tab=marks]")
+            check(p4.text_content(".marks .q").startswith("“Mr. Smith"), "bookmark listed with its sentence")
+            p4.click("[data-note]")
+            p4.fill(".note-in", "Read this again")
+            p4.keyboard.press("Enter")
+            p4.wait_for_selector(".marks .nt")
+            check(p4.text_content(".marks .nt") == "Read this again", "note added to the bookmark")
+            p4.wait_for_timeout(600)
+            p4.screenshot(path=str(SHOTS / "bookmarks.png"))
+            p4.click("[data-close]")
+            p4.evaluate("player.seek(0, false)")
+            p4.reload()
+            p4.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            p4.evaluate("player.seek(player.sents.findIndex(s => s.t.startsWith('Mr. Smith')), false)")
+            check(p4.get_attribute("#mark", "aria-pressed") == "true", "bookmark kept after reload")
+            p4.click("#toc"); p4.click("[data-tab=marks]"); p4.click(".marks .go")
+            check(p4.text_content("#now").startswith("Mr. Smith") and p4.is_hidden("#panel"), "tapping a bookmark jumps to it")
+            # sleep timer: end of chapter
+            p4.evaluate("player.seek(player.starts[1] + 1, false)")
+            p4.click("#sleep")
+            p4.click("[data-sleep=chapter]")
+            check(p4.text_content("#sleep") == "End of ch.", "sleep timer set to end of chapter")
+            p4.click("#play")
+            p4.wait_for_function("document.querySelector('#status').textContent.startsWith('Sleep timer')", timeout=20000)
+            check(not p4.evaluate("player.playing") and p4.evaluate("player.sents[player.i].c") == 2 and p4.text_content("#sleep") == "Sleep",
+                  "playback stops when the chapter ends")
+            # sleep timer: minutes
+            p4.evaluate("player.seek(1, false)")
+            p4.click("#sleep"); p4.click("[data-sleep='5']")
+            check(":" in p4.text_content("#sleep"), f"countdown shown ({p4.text_content('#sleep')})")
+            p4.evaluate("player.sleep.until = Date.now() + 600")
+            p4.click("#play")
+            p4.wait_for_function("document.querySelector('#status').textContent.startsWith('Sleep timer')", timeout=10000)
+            check(not p4.evaluate("player.playing"), "timer pauses after the chosen time")
+            # interruption (a call): the system pauses the audio, the player follows, play resumes
+            p4.evaluate("player.seek(1, false)")
+            p4.click("#play")
+            p4.wait_for_function("player.ms && player.ms.loadedFor >= 1 && !player.ms.audio.paused", timeout=10000)
+            p4.evaluate("player.ms.audio.pause()")
+            check(p4.get_attribute("#play", "aria-label") == "Play", "an outside pause (phone call) is reflected")
+            p4.click("#play")
+            p4.wait_for_function("player.playing", timeout=5000)
+            p4.click("#play")
+            # text size
+            before = p4.evaluate("parseFloat(getComputedStyle(document.querySelector('#now')).fontSize)")
+            p4.click("#voice"); p4.click("[data-size=l]")
+            after = p4.evaluate("parseFloat(getComputedStyle(document.querySelector('#now')).fontSize)")
+            check(after > before * 1.15, f"text size Large ({before:.0f}px → {after:.0f}px)")
+            p4.click("[data-size=m]"); p4.keyboard.press("Escape") if not p4.is_hidden("#menu") else None
+            # speed remembered per book
+            p4.evaluate("player.rate = 1.25; player.speed()")   # -> 1.5
+            # another device moves ahead: coming back to this tab picks it up
+            p4.evaluate("player.seek(2, false)")
+            p4.wait_for_timeout(300)
+            p4.evaluate(f"fetch('/api/books/' + player.book.id + '/position', {{method: 'PUT', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{sentence: 9, total: player.n, chapter: 'Chapter One', session: 'other-device'}})}})")
+            p4.wait_for_timeout(1200)
+            p4.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            p4.wait_for_function("player.i === 9", timeout=5000)
+            check("other device" in p4.text_content("#status"), "progress from another device is picked up")
+            p4.goto(base + "/#/")
+            p4.wait_for_selector("#cont .cont")
+            check(p4.text_content("#cont .t") == "Zag Test EPUB3" and "Resume" in p4.text_content("#cont"), "Continue listening shows the last book")
+            check(p4.locator(".books .bar").count() >= 1, "library shows progress lines")
+            p4.wait_for_timeout(500)
+            p4.screenshot(path=str(SHOTS / "library-continue.png"))
+            # edit title
+            p4.hover(".books li:first-child")
+            p4.click(".books li:first-child [data-edit]")
+            p4.fill(".edit input[name=title]", "Renamed Book")
+            p4.click("[data-save]")
+            p4.wait_for_selector("text=Renamed Book")
+            p4.reload()
+            p4.wait_for_selector(".books li")
+            check(p4.locator("text=Renamed Book").count() >= 1, "title edit saved")
+            # search appears with six or more books
+            for k in range(4):
+                p4.evaluate(f"""(async () => {{
+                  const s = await (await fetch('/api/ingest/start', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{digest: '{k}'.repeat(64), filename: 'Extra {k}.txt', kind: 'text', n_pages: 1, title: 'Extra Book {k}'}})}})).json();
+                  await fetch('/api/ingest/' + s.id + '/pages', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{first: 0, pages: [{{label: '1', text: 'Words here. '.repeat(80)}}]}})}});
+                  await fetch('/api/ingest/' + s.id + '/finish', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: '{{}}'}});
+                }})()""")
+            p4.reload()
+            p4.wait_for_selector("#search:not([hidden])")
+            p4.fill("#search", "extra book 2")
+            check(p4.locator(".books li").count() == 1, "search filters the library")
+            # speed per book: this book 1.5×, another 0.75×
+            p4.fill("#search", "")
+            p4.click("text=Renamed Book")
+            p4.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            check(p4.text_content("#speed") == "1.5×", "speed remembered for this book")
+
             # ---- phone
             ph = br.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
                                 user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148")

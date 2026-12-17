@@ -39,10 +39,17 @@ CREATE TABLE IF NOT EXISTS positions (
   book_id INTEGER PRIMARY KEY, sentence INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
   updated DOUBLE PRECISION NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, sentence INTEGER NOT NULL, text TEXT NOT NULL,
+  chapter TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created DOUBLE PRECISION NOT NULL
+);
 CREATE INDEX IF NOT EXISTS ix_ch_book ON chapters(book_id, ord);
+CREATE INDEX IF NOT EXISTS ix_bm_book ON bookmarks(book_id, sentence);
 """
+# Columns added after a table first shipped: (table, column, definition). Added on start-up if missing.
+MIGRATIONS = [("positions", "info", "TEXT NOT NULL DEFAULT '{}'")]
 
-ID_TABLES = {"books", "chapters"}
+ID_TABLES = {"books", "chapters", "bookmarks"}
 _lock = threading.RLock()
 _ready = False
 
@@ -166,8 +173,13 @@ def _ensure_schema() -> None:
                 # one cold start at a time creates the tables
                 con.execute("SELECT pg_advisory_xact_lock(727274)")
                 con.executescript(_pg_schema())
+                for table, col, kind in MIGRATIONS:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {kind}")
             else:
                 con.executescript(SCHEMA)
+                for table, col, kind in MIGRATIONS:
+                    if col not in [r[1] for r in con.execute(f"PRAGMA table_info({table})")]:
+                        con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
             con.commit()
         finally:
             con.close()
@@ -201,7 +213,7 @@ def loads(s: str | None, default=None):
 
 
 def delete_book(con, book_id: int) -> None:
-    for table in ("pages", "chapters", "positions"):
+    for table in ("pages", "chapters", "positions", "bookmarks"):
         con.execute(f"DELETE FROM {table} WHERE book_id=?", (book_id,))
     con.execute("DELETE FROM books WHERE id=?", (book_id,))
     con.commit()

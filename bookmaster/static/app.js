@@ -35,32 +35,68 @@ function route() {
 addEventListener("hashchange", route);
 
 // ================================================================== library
+let libraryBooks = [];
 async function library() {
   document.title = "Book Master";
   document.body.className = "lib-page";
-  app.innerHTML = `<main class="lib"><p class="brand">Book Master</p><ul class="books" id="books"></ul>
+  app.innerHTML = `<main class="lib"><p class="brand">Book Master</p><div id="cont"></div>
+    <input class="search" id="search" type="search" placeholder="Search your books" aria-label="Search your books" hidden>
+    <p class="label" id="libl" hidden>Your library</p><ul class="books" id="books"></ul>
     <label class="add" tabindex="0">Add a book<input type="file" id="file" accept=".pdf,.epub,.txt,application/pdf,application/epub+zip,text/plain" hidden></label>
     <p class="msg" id="msg" role="status" aria-live="polite"></p></main>`;
   $("#file").onchange = (e) => e.target.files[0] && addBook(e.target.files[0]);
   $(".add").onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#file").click(); } };
-  let list = [];
-  try { list = await api("/api/books"); } catch (e) { $("#msg").textContent = e.message; }
-  const ul = $("#books");
-  if (!ul) return;
-  if (!list.length) { ul.outerHTML = `<p class="hint">PDF, EPUB or text. Drop a file anywhere, or</p>`; return; }
-  ul.innerHTML = list.map((b) => {
-    const p = Math.round((b.progress || 0) * 100);
-    const info = [b.author, p ? `${p}%` : (b.words ? hours(b.words) : "")].filter(Boolean).join(" · ");
-    return `<li><a href="#/read/${b.id}"><span class="t">${esc(b.title)}</span><span class="m">${esc(info)}</span></a>
-      <button class="del" data-del="${b.id}" aria-label="Remove ${esc(b.title)}">×</button></li>`;
-  }).join("");
-  ul.onclick = async (e) => {
-    const d = e.target.closest("[data-del]");
-    if (!d || !confirm("Remove this book from your library?")) return;
-    try { await api(`/api/books/${d.dataset.del}`, { method: "DELETE" }); library(); } catch (err) { $("#msg").textContent = err.message; }
-  };
+  try { libraryBooks = await api("/api/books"); } catch (e) { $("#msg").textContent = e.message; return; }
+  if (!$("#books")) return;
+  if (!libraryBooks.length) { $("#books").outerHTML = `<p class="hint">PDF, EPUB or text. Drop a file anywhere, or</p>`; return; }
+  // the book listened to most recently, unless it is finished
+  const last = libraryBooks.filter((b) => b.listened && b.progress < 0.999).sort((a, b) => b.listened - a.listened)[0];
+  if (last) {
+    $("#cont").innerHTML = `<p class="label">Continue listening</p><a class="cont" href="#/read/${last.id}">
+      <span class="t">${esc(last.title)}</span>
+      <span class="m">${esc([last.author, last.chapter].filter(Boolean).join(" · "))}</span>
+      <span class="bar"><i style="width:${(last.progress * 100).toFixed(1)}%"></i></span>
+      <span class="row2"><span class="m">${Math.floor(last.progress * 100)}%${last.left != null ? ` · ${dur(last.left)} left` : ""}</span><span class="go">Resume →</span></span></a>`;
+  }
+  $("#libl").hidden = false;
+  if (libraryBooks.length >= 6) { $("#search").hidden = false; $("#search").oninput = () => drawBooks(); }
+  drawBooks();
+  $("#books").onclick = bookAction;
 }
-const hours = (w, rate = 1) => { const m = Math.round(w / (160 * rate)); return m < 60 ? `${Math.max(1, m)} min` : `${Math.floor(m / 60)}h ${m % 60}m`; };
+function drawBooks() {
+  const q = ($("#search")?.value || "").trim().toLowerCase();
+  const list = libraryBooks.filter((b) => !q || `${b.title} ${b.author}`.toLowerCase().includes(q));
+  $("#books").innerHTML = list.length ? list.map((b) => {
+    const p = b.progress || 0;
+    const info = [b.author, p >= 0.999 ? "Finished" : p ? `${Math.floor(p * 100)}%` : (b.words ? dur((b.words * 0.38)) : "")].filter(Boolean).join(" · ");
+    return `<li data-id="${b.id}"><a href="#/read/${b.id}"><span class="t">${esc(b.title)}</span><span class="m">${esc(info)}</span>
+      ${p ? `<span class="bar"><i style="width:${(p * 100).toFixed(1)}%"></i></span>` : ""}</a>
+      <span class="acts"><button class="lnk" data-edit="${b.id}">Edit</button><button class="del" data-del="${b.id}" aria-label="Remove ${esc(b.title)}">×</button></span></li>`;
+  }).join("") : `<li class="none">No books match “${esc(q)}”.</li>`;
+}
+async function bookAction(e) {
+  const d = e.target.closest("[data-del]"), ed = e.target.closest("[data-edit]"), sv = e.target.closest("[data-save]"), cn = e.target.closest("[data-cancel]");
+  if (d) {
+    if (!confirm("Remove this book from your library?")) return;
+    try { await api(`/api/books/${d.dataset.del}`, { method: "DELETE" }); library(); } catch (err) { $("#msg").textContent = err.message; }
+  } else if (ed) {
+    const b = libraryBooks.find((x) => String(x.id) === ed.dataset.edit), li = ed.closest("li");
+    li.innerHTML = `<form class="edit" data-form="${b.id}"><input name="title" value="${esc(b.title)}" aria-label="Title" required maxlength="300">
+      <input name="author" value="${esc(b.author)}" placeholder="Author" aria-label="Author" maxlength="200">
+      <span class="acts"><button class="lnk" data-save>Save</button><button class="lnk" type="button" data-cancel>Cancel</button></span></form>`;
+    const f = li.querySelector("form");
+    f.title.focus();
+    f.onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await api(`/api/books/${b.id}`, { method: "PATCH", json: { title: f.title.value.trim() || b.title, author: f.author.value.trim() } });
+        Object.assign(b, { title: f.title.value.trim() || b.title, author: f.author.value.trim() });
+      } catch (err) { $("#msg").textContent = err.message; }
+      drawBooks();
+    };
+  } else if (cn) drawBooks();
+  else if (sv) { /* handled by the form's submit */ }
+}
 
 addEventListener("dragover", (e) => { if (!player) e.preventDefault(); });
 addEventListener("drop", (e) => { if (player) return; e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) addBook(f); });
@@ -346,13 +382,15 @@ const VOICES = [["en-US-AvaNeural", "Ava", "US"], ["en-US-AndrewNeural", "Andrew
   ["en-US-BrianNeural", "Brian", "US"], ["en-GB-SoniaNeural", "Sonia", "UK"], ["en-GB-RyanNeural", "Ryan", "UK"],
   ["en-IN-NeerjaNeural", "Neerja", "India"], ["en-IN-PrabhatNeural", "Prabhat", "India"]];
 const DEFAULT_VOICE = VOICES[0][0];
-const savedVoice = () => { const v = store.get("mvoice", DEFAULT_VOICE); return VOICES.some((x) => x[0] === v) ? v : DEFAULT_VOICE; };
+const validVoice = (v) => (VOICES.some((x) => x[0] === v) ? v : DEFAULT_VOICE);
 const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const words = (s) => s.split(/\s+/).length;
+const cancelled = () => Object.assign(new Error("stopped"), { cancelled: true });
+const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
-// The device's built-in voices (Web Speech API): instant, free, offline on most devices.
+// The device's built-in voices (Web Speech API): free, offline on most devices.
 class SystemEngine {
-  constructor() { this.voice = null; this.pick(); if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => this.pick(); }
+  constructor(hooks) { this.hooks = hooks; this.voice = null; this.pick(); if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => this.pick(); }
   get available() { return "speechSynthesis" in window; }
   pick() {
     if (!this.available) return;
@@ -361,6 +399,7 @@ class SystemEngine {
       + (/natural|neural|online/i.test(v.name) ? 4 : 0) + (/premium|enhanced|siri/i.test(v.name) ? 3 : 0) + (/google/i.test(v.name) ? 2 : 0) + (v.localService ? 0 : 1);
     this.voice = speechSynthesis.getVoices().sort((a, b) => score(b) - score(a))[0] || null;
   }
+  position(i) { return this.cur === i && this.t0 ? ((Date.now() - this.t0) / 1000) * this.rate : 0; }
   speak(i, sents, rate) {
     return new Promise((resolve, reject) => {
       if (!this.available) return reject(new Error("This browser has no built-in voices. Choose a Microsoft voice."));
@@ -368,11 +407,15 @@ class SystemEngine {
       const u = new SpeechSynthesisUtterance(sents[i].t);
       this.u = u;   // keep a reference: Chrome drops the end event of garbage-collected utterances
       if (this.voice) { u.voice = this.voice; u.lang = this.voice.lang; }
-      u.rate = rate;
+      u.rate = rate; this.rate = rate; this.cur = i; this.t0 = 0;
       let done = false, started = false;
       const t0 = Date.now();
-      u.onstart = () => { started = true; };
-      const finish = (ok, err) => { if (done) return; done = true; clearInterval(this.watch); ok ? resolve() : reject(err); };
+      u.onstart = () => { started = true; this.t0 = Date.now(); };
+      const finish = (ok, err) => {
+        if (done) return; done = true; clearInterval(this.watch);
+        if (ok && this.t0) this.hooks.measured(i, ((Date.now() - this.t0) / 1000) * rate, "system");
+        this.t0 = 0; ok ? resolve() : reject(err);
+      };
       u.onend = () => finish(true);
       u.onerror = (e) => finish(false, Object.assign(new Error(e.error), { cancelled: /interrupted|canceled/.test(e.error) }));
       // some browsers never fire 'end': stop waiting once nothing is speaking any more
@@ -382,18 +425,22 @@ class SystemEngine {
       speechSynthesis.speak(u);
     });
   }
-  stop() { clearInterval(this.watch); if (this.available) speechSynthesis.cancel(); }
+  stop() { clearInterval(this.watch); this.t0 = 0; if (this.available) speechSynthesis.cancel(); }
 }
 
 // Microsoft voices: the server fetches each sentence's audio. Every sentence is its own short clip, so
 // the text on screen changes exactly when the voice moves on. The next few sentences are fetched ahead.
-const cancelled = () => Object.assign(new Error("stopped"), { cancelled: true });
 class MicrosoftEngine {
-  constructor(onStatus) {
-    this.onStatus = onStatus; this.voice = savedVoice(); this.cache = new Map();
-    this.audio = new Audio(); this.audio.preservesPitch = true;
+  constructor(voice, hooks) {
+    this.voice = voice; this.hooks = hooks; this.cache = new Map(); this.loadedFor = -1;
+    const a = (this.audio = new Audio());
+    a.preservesPitch = true;
+    a.onloadedmetadata = () => { if (this.loadedFor >= 0 && isFinite(a.duration)) this.hooks.measured(this.loadedFor, a.duration, "ms"); };
+    // paused by something else (a phone call, headphones unplugged, the system): the player should know
+    a.onpause = () => { if (!this.selfPause && !a.ended && this.loadedFor >= 0) this.hooks.interrupted(); };
   }
   get canPause() { return true; }
+  position(i) { return this.loadedFor === i ? this.audio.currentTime || 0 : 0; }
   request(i, sents) {
     if (i >= sents.length || this.cache.has(i)) return;
     const ctl = new AbortController(), c = { ctl };
@@ -408,78 +455,115 @@ class MicrosoftEngine {
   }
   async clip(i, sents) {
     for (let k = i; k < i + 4; k++) this.request(k, sents);
-    try { return await this.cache.get(i).p; }
-    catch (e) {
-      if (e.name === "AbortError") throw cancelled();
-      this.cache.delete(i); this.request(i, sents);   // one more try before giving up
-      return await this.cache.get(i).p.catch((e2) => { throw e2.name === "AbortError" ? cancelled() : e2; });
+    for (let attempt = 0; ; attempt++) {   // up to three tries for one sentence before giving up
+      try { return await this.cache.get(i).p; }
+      catch (e) {
+        if (e.name === "AbortError" || e.cancelled) throw cancelled();
+        if (attempt >= 2) throw e;
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        this.cache.delete(i); this.request(i, sents);
+      }
     }
   }
-  async speak(i, sents, rate) {
+  async speak(i, sents, rate, startAt = 0) {
     for (const [k, c] of this.cache) if ((k < i - 1 || k > i + 8) && c.url) { URL.revokeObjectURL(c.url); this.cache.delete(k); }
-    const slow = setTimeout(() => this.onStatus("Preparing the voice…"), 700);
+    const slow = setTimeout(() => this.hooks.status("Preparing the voice…"), 700);
     let url;
     try { url = await this.clip(i, sents); } finally { clearTimeout(slow); }
-    this.onStatus("");
+    this.hooks.status("");
     const a = this.audio, token = (this.token = Symbol());
-    a.src = url; a.playbackRate = rate;
+    this.selfPause = true;
+    a.src = url; a.playbackRate = rate; this.loadedFor = i;
+    if (startAt > 0) a.currentTime = startAt;
     await new Promise((resolve, reject) => {
       this.cancel = () => reject(cancelled());
       a.onended = () => resolve();
       a.onerror = () => reject(new Error("This clip could not be played."));
+      this.selfPause = false;
       a.play().catch(reject);
     });
     if (token !== this.token) throw cancelled();
   }
   setRate(r) { this.audio.playbackRate = r; }
-  pause() { this.audio.pause(); }
-  resume() { return this.audio.play(); }
+  pause() { this.selfPause = true; this.audio.pause(); }
+  resume() { this.selfPause = false; return this.audio.play(); }
   stop() {
-    this.token = null; this.audio.pause(); this.cancel?.(); this.cancel = null;
+    this.token = null; this.selfPause = true; this.audio.pause(); this.cancel?.(); this.cancel = null;
     for (const [k, c] of this.cache) if (!c.url) { c.ctl.abort(); this.cache.delete(k); }
   }
-  setVoice(v) { this.voice = v; store.set("mvoice", v); this.stop(); this.clear(); }
+  setVoice(v) { this.voice = v; this.stop(); this.clear(); this.loadedFor = -1; }
   clear() { for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); this.cache.clear(); }
-  unlock() { this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
+  unlock() { this.selfPause = true; this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
   destroy() { this.stop(); this.clear(); }
 }
-const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
 
 // ================================================================== player
 const ICON = {
   play: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>`,
   pause: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z" fill="currentColor"/></svg>`,
+  back: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4.5a7.5 7.5 0 1 0 7.5-8z" fill="currentColor"/><text x="12" y="16.2" font-size="6.4" text-anchor="middle" fill="currentColor" font-family="system-ui,sans-serif" font-weight="600">15</text></svg>`,
+  fwd: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2l5 4-5 4V7a6 6 0 1 0 6 6h1.5A7.5 7.5 0 1 1 12 5z" fill="currentColor"/><text x="12" y="16.2" font-size="6.4" text-anchor="middle" fill="currentColor" font-family="system-ui,sans-serif" font-weight="600">15</text></svg>`,
+  mark: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h10v17l-5-3.6-5 3.6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
+  marked: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h10v17l-5-3.6-5 3.6z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
 };
 const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const SLEEP_MINUTES = [5, 10, 15, 30, 45, 60];
+const SIZES = [["s", "Small"], ["m", "Medium"], ["l", "Large"]];
+const SKIP_SEC = 15;
+const session = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random())).slice(0, 36);
+
+// 3725 -> "1h 2m", 400 -> "7 min", 30 -> "under a minute"
+function dur(sec) {
+  const m = Math.round(sec / 60);
+  if (sec < 45) return "under a minute";
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+const clock = (sec) => { sec = Math.max(0, Math.floor(sec)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(s).padStart(2, "0")}`; };
+const finishAt = (sec) => new Date(Date.now() + sec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+function ago(t) {
+  const d = new Date(t * 1000), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 86400000);
+  return days === 0 ? "Saved today" : days === 1 ? "Saved yesterday" : `Saved ${d.toLocaleDateString([], { day: "numeric", month: "short" })}`;
+}
 
 async function openReader(id) {
   document.body.className = "read-page";
   app.innerHTML = `<main class="reader"><p class="loading">Opening…</p></main>`;
-  let book;
-  try { book = await api(`/api/books/${id}`); }
+  let book, marks = [];
+  try { [book, marks] = await Promise.all([api(`/api/books/${id}`), api(`/api/books/${id}/bookmarks`).catch(() => [])]); }
   catch (e) { app.innerHTML = `<main class="lib"><p class="msg err">${esc(e.message)}</p><a class="add" href="#/">Back to your books</a></main>`; return; }
   if (!location.hash.startsWith(`#/read/${id}`)) return;
-  player = new Player(book);
+  player = new Player(book, marks);
 }
 
 class Player {
-  constructor(book) {
-    this.book = book;
+  constructor(book, marks) {
+    this.book = book; this.marks = marks || [];
     Object.assign(this, buildSentences(book));
     this.n = this.sents.length;
+    this.wc = this.sents.map((s) => words(s.t));
     this.after = new Array(this.n + 1).fill(0);   // words from sentence i to the end
-    for (let k = this.n - 1; k >= 0; k--) this.after[k] = this.after[k + 1] + words(this.sents[k].t);
-    this.rate = store.get("rate", 1);
-    this.engineName = store.get("engine", "microsoft") === "system" ? "system" : "microsoft";
-    this.playing = false; this.run = 0; this.lastSave = 0;
-    this.i = this.startAt();
+    for (let k = this.n - 1; k >= 0; k--) this.after[k] = this.after[k + 1] + this.wc[k];
+    this.ends = this.starts.map((s, k) => (k + 1 < this.starts.length ? this.starts[k + 1] : this.n));
+    // listening preferences: this book's own, else the last ones used
+    const prefs = store.get(`prefs:${book.id}`, {});
+    this.rate = SPEEDS.includes(prefs.rate) ? prefs.rate : store.get("rate", 1);
+    this.voice = validVoice(prefs.voice || store.get("mvoice", DEFAULT_VOICE));
+    this.engineName = (prefs.engine || store.get("engine", "microsoft")) === "system" ? "system" : "microsoft";
+    // measured narration length: seconds per sentence at normal speed, and seconds per word as the estimate
+    this.dur = new Map();
+    this.spw = store.get(`spw:${this.engineName}`, 0.38);
+    this.playing = false; this.run = 0; this.lastSave = 0; this.startAt = 0; this.sleep = null; this.dirty = false;
+    this.serverUpdated = book.position?.updated || 0;
+    this.i = this.startPos();
     document.title = book.title;
     this.render();
     this.show(this.i, false);
     this.bind();
     this.media();
   }
-  startAt() {
+  startPos() {
     const local = store.get(`pos:${this.book.id}`), server = this.book.position;
     let i = null;
     if (local && (!server || local.t / 1000 >= server.updated - 1)) i = local.i;
@@ -490,60 +574,100 @@ class Player {
     }
     return Math.min(Math.max(0, i), Math.max(0, this.n - 1));
   }
+
+  // ---------------------------------------------------------------- timing
+  est(k) { return this.dur.get(k) ?? this.wc[k] * this.spw; }   // seconds at normal speed
+  secondsBetween(a, b) {   // sentences a..b-1, measured where heard, estimated elsewhere
+    let s = (this.after[a] - this.after[b]) * this.spw;
+    for (const [k, d] of this.dur) if (k >= a && k < b) s += d - this.wc[k] * this.spw;
+    return Math.max(0, s);
+  }
+  offset() { return this.engine().position(this.i); }
+  measured(i, seconds, kind) {
+    if (!(seconds > 0.2) || kind !== (this.engineName === "system" ? "system" : "ms")) return;
+    this.dur.set(i, seconds);
+    this.spw = this.spw * 0.9 + (seconds / this.wc[i]) * 0.1;   // learn this voice's pace
+    store.set(`spw:${this.engineName}`, this.spw);
+    this.meta();
+  }
+
+  // ---------------------------------------------------------------- screen
   render() {
-    app.innerHTML = `<main class="reader" id="reader">
+    app.innerHTML = `<main class="reader size-${store.get("tsize", "m")}" id="reader">
       <a class="back ui" href="#/" aria-label="Your books">←</a>
-      <p class="chap ui" id="chap"></p>
+      <button class="chap ui" id="chap" aria-label="Contents"></button>
+      <button class="top-right ui" id="toc" aria-label="Contents and bookmarks">Contents</button>
       <div class="stage" id="stage"><p class="now" id="now" aria-live="polite"></p><p class="next" id="next" aria-hidden="true"></p></div>
       <div class="controls ui" id="controls">
         <input class="seek" id="seek" type="range" min="0" max="${Math.max(0, this.n - 1)}" step="1" aria-label="Position in the book">
+        <div class="meta-row"><span class="meta" id="chleft"></span><span class="meta right" id="left"></span></div>
         <div class="row">
-          <span class="meta" id="pct"></span>
+          <button class="txt" id="sleep" aria-haspopup="true" aria-label="Sleep timer">Sleep</button>
           <button class="txt" id="speed" aria-label="Playback speed"></button>
+          <button class="icon" id="rew" aria-label="Back ${SKIP_SEC} seconds">${ICON.back}</button>
           <button class="play" id="play" aria-label="Play">${ICON.play}</button>
-          <button class="txt" id="voice" aria-haspopup="true" aria-label="Voice"></button>
-          <span class="meta right" id="left"></span>
+          <button class="icon" id="ffw" aria-label="Forward ${SKIP_SEC} seconds">${ICON.fwd}</button>
+          <button class="txt" id="voice" aria-haspopup="true" aria-label="Voice and text size"></button>
+          <button class="icon" id="mark" aria-label="Bookmark this sentence">${ICON.mark}</button>
         </div>
         <p class="status" id="status" role="status"></p>
       </div>
       <div class="menu" id="menu" hidden></div>
+      <section class="panel" id="panel" hidden aria-label="Contents and bookmarks"></section>
     </main>`;
-    this.el = { reader: $("#reader"), now: $("#now"), next: $("#next"), chap: $("#chap"), seek: $("#seek"), pct: $("#pct"), left: $("#left"),
-      play: $("#play"), speed: $("#speed"), voice: $("#voice"), status: $("#status"), menu: $("#menu"), stage: $("#stage") };
+    const ids = ["reader", "now", "next", "chap", "toc", "seek", "chleft", "left", "sleep", "speed", "rew", "play", "ffw", "voice", "mark", "status", "menu", "panel", "stage"];
+    this.el = Object.fromEntries(ids.map((k) => [k, $(`#${k}`)]));
     this.el.speed.textContent = `${this.rate}×`;
     this.labelVoice();
     if (!this.n) this.el.now.textContent = "This book has no readable text.";
   }
-  labelVoice() {
-    this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === savedVoice())[1] : "Device";
-  }
+  labelVoice() { this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === this.voice)[1] : "Device"; }
   status(t) { if (this.el) this.el.status.textContent = t || ""; }
+  flash(t) { this.status(t); clearTimeout(this.flashT); this.flashT = setTimeout(() => { if (this.el.status.textContent === t) this.status(""); }, 2200); }
   show(i, animate = true) {
     const s = this.sents[i];
     if (!s) return;
-    const { now, next, chap, seek, pct, left } = this.el;
+    const { now, next, chap, seek } = this.el;
     now.textContent = s.t;
     next.textContent = this.sents[i + 1] && this.sents[i + 1].c === s.c ? this.sents[i + 1].t : "";
     if (animate) { now.classList.remove("in"); next.classList.remove("in"); void now.offsetWidth; now.classList.add("in"); next.classList.add("in"); }
     chap.textContent = this.chapters[s.c]?.title || "";
     seek.value = i;
     seek.style.setProperty("--p", `${this.n > 1 ? (100 * i) / (this.n - 1) : 0}%`);
-    pct.textContent = `${Math.floor((100 * i) / Math.max(1, this.n))}%`;
-    left.textContent = `${hours(this.after[i], this.rate)} left`;
+    this.markIcon();
+    this.meta();
   }
+  meta() {
+    if (!this.n || !this.el) return;
+    const c = this.sents[this.i].c, off = this.offset();
+    const chLeft = Math.max(0, this.secondsBetween(this.i, this.ends[c]) - off) / this.rate;
+    const left = Math.max(0, this.secondsBetween(this.i, this.n) - off) / this.rate;
+    const pct = Math.floor((100 * (this.n > 1 ? this.i / (this.n - 1) : 1)));
+    this.el.chleft.textContent = `${dur(chLeft)} left in chapter`;
+    this.el.left.innerHTML = `${pct}% · ${dur(left)} left<span class="fin"> · done ${finishAt(left)}</span>`;
+    if (this.sleep) this.el.sleep.textContent = this.sleep.mode === "chapter" ? "End of ch." : clock((this.sleep.until - Date.now()) / 1000);
+  }
+  markIcon() {
+    const on = this.marks.some((m) => m.sentence === this.i);
+    this.el.mark.innerHTML = on ? ICON.marked : ICON.mark;
+    this.el.mark.setAttribute("aria-pressed", on);
+  }
+
+  // ---------------------------------------------------------------- engines
   engine() {
-    if (this.engineName === "microsoft") {
-      if (!this.ms) this.ms = new MicrosoftEngine((t) => this.status(t));
-      return this.ms;
-    }
-    return (this.system ||= new SystemEngine());
+    const hooks = { status: (t) => this.status(t), measured: (i, s, k) => this.measured(i, s, k), interrupted: () => this.interrupted() };
+    if (this.engineName === "microsoft") return (this.ms ||= new MicrosoftEngine(this.voice, hooks));
+    return (this.system ||= new SystemEngine(hooks));
   }
+  wait(ms, run) { return new Promise((r) => { const t = setTimeout(r, ms); this.waitCancel = () => { clearTimeout(t); r(); }; }).then(() => run === this.run); }
   async loop() {
     const run = ++this.run, eng = this.engine();
     while (this.playing && run === this.run && this.i < this.n) {
+      if (this.sleep?.mode === "chapter" && this.sents[this.i].c !== this.sleep.chapter) { this.sleepDone(); return; }
       this.show(this.i);
       this.save();
-      try { await eng.speak(this.i, this.sents, this.rate); }
+      const startAt = this.startAt; this.startAt = 0;
+      try { await eng.speak(this.i, this.sents, this.rate, startAt); }
       catch (e) {
         if (run !== this.run || e.cancelled) return;
         if (eng === this.ms) {    // the Microsoft voice is not answering: carry on with the device voice
@@ -555,8 +679,9 @@ class Player {
         this.status(e.message); this.setPlaying(false); return;
       }
       if (run !== this.run) return;
-      if (this.el.status.textContent.startsWith("Loading")) this.status("");
-      this.i++;
+      const next = this.sents[this.i + 1];
+      this.i++; this.dirty = true;
+      if (next && next.c !== this.sents[this.i - 1].c && !(await this.wait(1200 / this.rate, run))) return;   // a breath between chapters
     }
     if (this.i >= this.n) { this.i = this.n - 1; this.setPlaying(false); this.el.next.textContent = ""; this.status("The end."); this.save(true); }
   }
@@ -565,10 +690,16 @@ class Player {
     this.el.play.innerHTML = on ? ICON.pause : ICON.play;
     this.el.play.setAttribute("aria-label", on ? "Pause" : "Play");
     this.el.reader.classList.toggle("playing", on);
-    if (!on) { clearTimeout(this.idleT); this.idle(false); }   // controls come back whenever reading stops
-    else this.wakeUi();
+    if (!on) { clearTimeout(this.idleT); this.idle(false); } else this.wakeUi();
     if ("mediaSession" in navigator) navigator.mediaSession.playbackState = on ? "playing" : "paused";
+    clearInterval(this.ticker);
+    if (on) this.ticker = setInterval(() => this.tick(), 1000);
     this.wake();
+  }
+  tick() {
+    if (this.sleep?.mode === "time" && Date.now() >= this.sleep.until) return this.sleepDone();
+    this.meta();
+    if (this.playing && Date.now() - this.lastSave > 15000) this.save();
   }
   toggle() { this.playing ? this.pause() : this.play(); }
   play() {
@@ -585,54 +716,198 @@ class Player {
     const eng = this.engine();
     this.setPlaying(false);
     if (eng.canPause && eng.audio && !eng.audio.paused && eng.audio.src !== SILENCE) { eng.pause(); this.paused = eng; }
-    else { this.run++; eng.stop(); }
+    else { this.run++; this.waitCancel?.(); eng.stop(); }
     this.save(true);
   }
-  seek(i, keepPlaying = this.playing) {
+  interrupted() {   // the system paused the audio (a call, headphones unplugged): reflect it, resume where it stopped
+    if (!this.playing) return;
+    this.setPlaying(false); this.paused = this.ms; this.save(true);
+  }
+  seek(i, keepPlaying = this.playing, startAt = 0) {
     this.i = Math.min(Math.max(0, i), this.n - 1);
-    this.paused = null; this.run++;
+    this.paused = null; this.run++; this.waitCancel?.(); this.startAt = startAt; this.dirty = true;
     this.ms?.stop(); this.system?.stop();
     this.status("");
     this.show(this.i);
     this.save(true);
     if (keepPlaying) { this.playing = true; this.loop(); } else this.setPlaying(false);
   }
+  skip(delta) {   // move along the audio timeline, across sentences, by real (measured or estimated) time
+    let i = this.i, t = this.offset() + delta;
+    while (t < 0 && i > 0) { i--; t += this.est(i); }
+    if (t < 0) t = 0;
+    while (i < this.n - 1 && t >= this.est(i)) { t -= this.est(i); i++; }
+    const eng = this.engine();
+    if (i === this.i && eng === this.ms && eng.loadedFor === i && (this.playing || this.paused)) { eng.audio.currentTime = t; this.meta(); return; }
+    this.seek(i, this.playing, eng === this.ms ? t : 0);
+  }
   chapter(dir) {
     const c = this.sents[this.i]?.c ?? 0;
     const target = dir < 0 && this.i > this.starts[c] + 1 ? c : c + dir;
     if (target >= 0 && target < this.starts.length) this.seek(this.starts[target]);
   }
+  remember() { store.set(`prefs:${this.book.id}`, { rate: this.rate, voice: this.voice, engine: this.engineName }); }
   speed() {
     this.rate = SPEEDS[(SPEEDS.indexOf(this.rate) + 1) % SPEEDS.length] || 1;
-    store.set("rate", this.rate);
+    store.set("rate", this.rate); this.remember();
     this.el.speed.textContent = `${this.rate}×`;
     this.ms?.setRate(this.rate);
-    this.show(this.i, false);
+    this.meta();
   }
-  menu() {
+
+  // ---------------------------------------------------------------- menus: voice + text size, sleep timer
+  openMenu(kind) {
     const m = this.el.menu;
-    if (!m.hidden) { m.hidden = true; return; }
-    const v = savedVoice();
-    m.innerHTML = `<p class="mh">Microsoft voices</p>${VOICES.map(([id, name, accent]) => `<button data-v="${id}" class="${this.engineName === "microsoft" && v === id ? "on" : ""}">${name} <span>${accent}</span></button>`).join("")}
-      <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>`;
+    if (!m.hidden && m.dataset.kind === kind) { m.hidden = true; return; }
+    m.dataset.kind = kind;
+    if (kind === "voice") {
+      const size = store.get("tsize", "m");
+      m.innerHTML = `<p class="mh">Microsoft voices</p>${VOICES.map(([id, name, accent]) => `<button data-v="${id}" class="${this.engineName === "microsoft" && this.voice === id ? "on" : ""}">${name} <span>${accent}</span></button>`).join("")}
+        <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>
+        <p class="mh">Text size</p><div class="sizes">${SIZES.map(([k, l]) => `<button data-size="${k}" class="${size === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
+    } else {
+      const on = this.sleep;
+      m.innerHTML = `<p class="mh">Sleep timer</p>${SLEEP_MINUTES.map((n) => `<button data-sleep="${n}">${n} min</button>`).join("")}
+        <button data-sleep="chapter" class="${on?.mode === "chapter" ? "on" : ""}">End of chapter</button>
+        ${on ? `<button data-sleep="off">Turn off</button>` : ""}`;
+    }
     m.hidden = false;
   }
   chooseVoice(v) {
     this.el.menu.hidden = true;
     const was = this.playing;
-    this.run++; this.paused = null; this.ms?.stop(); this.system?.stop();
+    this.run++; this.paused = null; this.waitCancel?.(); this.ms?.stop(); this.system?.stop();
     if (v === "system") this.engineName = "system";
-    else { this.engineName = "microsoft"; this.engine().setVoice(v); }
-    store.set("engine", this.engineName);
-    this.labelVoice(); this.status("");
+    else { this.engineName = "microsoft"; this.voice = v; store.set("mvoice", v); this.engine().setVoice(v); }
+    store.set("engine", this.engineName); this.remember();
+    this.dur.clear(); this.spw = store.get(`spw:${this.engineName}`, 0.38);   // a new voice has its own pace
+    this.labelVoice(); this.status(""); this.meta();
     if (was) this.play(); else this.setPlaying(false);
   }
+  textSize(k) {
+    store.set("tsize", k);
+    this.el.reader.classList.remove("size-s", "size-m", "size-l"); this.el.reader.classList.add(`size-${k}`);
+    this.el.menu.querySelectorAll("[data-size]").forEach((b) => b.classList.toggle("on", b.dataset.size === k));
+  }
+  setSleep(v) {
+    this.el.menu.hidden = true;
+    if (v === "off") { this.sleep = null; this.el.sleep.textContent = "Sleep"; this.flash("Sleep timer off"); return; }
+    this.sleep = v === "chapter" ? { mode: "chapter", chapter: this.sents[this.i].c } : { mode: "time", until: Date.now() + v * 60000 };
+    this.el.sleep.classList.add("on");
+    this.flash(v === "chapter" ? "Stopping at the end of this chapter" : `Stopping in ${v} minutes`);
+    this.meta();
+  }
+  sleepDone() {
+    this.sleep = null; this.el.sleep.textContent = "Sleep"; this.el.sleep.classList.remove("on");
+    if (this.playing) this.pause();
+    this.status("Sleep timer: paused. Sleep well.");
+  }
+
+  // ---------------------------------------------------------------- bookmarks
+  async toggleMark() {
+    if (!this.n) return;
+    const i = this.i, have = this.marks.find((m) => m.sentence === i);
+    try {
+      if (have) {
+        await api(`/api/bookmarks/${have.id}`, { method: "DELETE" });
+        this.marks = this.marks.filter((m) => m !== have); this.flash("Bookmark removed");
+      } else {
+        const r = await api(`/api/books/${this.book.id}/bookmarks`, { json: { sentence: i, text: this.sents[i].t.slice(0, 1000), chapter: this.chapters[this.sents[i].c]?.title || "" } });
+        if (!r.duplicate) this.marks.push({ id: r.id, sentence: i, text: this.sents[i].t, chapter: this.chapters[this.sents[i].c]?.title || "", note: "", created: Date.now() / 1000 });
+        this.marks.sort((a, b) => a.sentence - b.sentence); this.flash("Bookmarked");
+      }
+    } catch (e) { this.flash(e.message); }
+    this.markIcon();
+  }
+
+  // ---------------------------------------------------------------- contents + bookmarks panel
+  openPanel(tab = "contents") {
+    const p = this.el.panel;
+    this.tab = tab;
+    const c = this.sents[this.i]?.c ?? 0;
+    let body;
+    if (tab === "contents") {
+      body = `<ol class="toc">${this.chapters.map((ch, k) => {
+        const len = Math.max(1, this.ends[k] - this.starts[k]);
+        const pct = k < c ? 1 : k > c ? 0 : (this.i - this.starts[k]) / len;
+        const done = pct >= 0.999 || (k < c);
+        return `<li class="${k === c ? "cur" : ""}${ch.matter ? " matter" : ""}"><button data-ch="${k}">
+          <span class="num">${String(k + 1).padStart(2, "0")}</span><span class="tt">${esc(ch.title)}</span>
+          <span class="pc">${done ? "✓" : pct > 0 ? `${Math.floor(pct * 100)}%` : dur(this.secondsBetween(this.starts[k], this.ends[k]) / this.rate)}</span>
+          <span class="bar"><i style="width:${(pct * 100).toFixed(1)}%"></i></span></button></li>`;
+      }).join("")}</ol>`;
+    } else {
+      body = this.marks.length ? `<ul class="marks">${this.marks.map((m) => {
+        const k = this.sents[m.sentence]?.c ?? 0;
+        return `<li data-id="${m.id}"><button class="go" data-s="${m.sentence}">
+          <span class="mm">Chapter ${String(k + 1).padStart(2, "0")} · ${clock(this.secondsBetween(0, Math.min(m.sentence, this.n)))}</span>
+          <span class="q">“${esc(m.text.length > 160 ? m.text.slice(0, 157) + "…" : m.text)}”</span></button>
+          <span class="note">${m.note ? `<span class="nt">${esc(m.note)}</span>` : ""}</span>
+          <span class="acts"><span class="mm">${ago(m.created)}</span><button class="lnk" data-note="${m.id}">${m.note ? "Edit note" : "Add note"}</button><button class="lnk" data-del-mark="${m.id}" aria-label="Delete bookmark">Delete</button></span></li>`;
+      }).join("")}</ul>` : `<p class="empty">No bookmarks yet. Tap the bookmark button while listening to save the sentence you're hearing.</p>`;
+    }
+    p.innerHTML = `<header><div class="tabs"><button data-tab="contents" class="${tab === "contents" ? "on" : ""}">Contents</button>
+      <button data-tab="marks" class="${tab === "marks" ? "on" : ""}">Bookmarks${this.marks.length ? ` · ${this.marks.length}` : ""}</button></div>
+      <button class="close" data-close aria-label="Close">×</button></header>
+      <p class="sub">${esc(this.book.title)}${tab === "contents" ? ` · ${this.chapters.length} chapters · ${dur(this.secondsBetween(0, this.n) / this.rate)}` : ""}</p>${body}`;
+    p.hidden = false;
+    this.el.reader.classList.add("panel-open");
+    this.idle(false);
+    if (tab === "contents") p.querySelector(".cur")?.scrollIntoView({ block: "center" });
+  }
+  closePanel() { this.el.panel.hidden = true; this.el.reader.classList.remove("panel-open"); }
+  async panelClick(ev) {
+    const t = ev.target;
+    const b = t.closest("button");
+    if (!b) return;
+    if (b.dataset.close != null) return this.closePanel();
+    if (b.dataset.tab) return this.openPanel(b.dataset.tab);
+    if (b.dataset.ch) { this.closePanel(); return this.seek(this.starts[+b.dataset.ch]); }
+    if (b.dataset.s) { this.closePanel(); return this.seek(+b.dataset.s); }
+    if (b.dataset.delMark) {
+      await api(`/api/bookmarks/${b.dataset.delMark}`, { method: "DELETE" }).catch(() => {});
+      this.marks = this.marks.filter((m) => String(m.id) !== b.dataset.delMark); this.markIcon(); return this.openPanel("marks");
+    }
+    if (b.dataset.note) {
+      const m = this.marks.find((x) => String(x.id) === b.dataset.note), li = b.closest("li");
+      li.querySelector(".note").innerHTML = `<input class="note-in" maxlength="1000" placeholder="Your note" value="${esc(m.note)}" aria-label="Note">`;
+      const inp = li.querySelector(".note-in");
+      inp.focus();
+      const saveNote = async () => {
+        if (inp.dataset.done) return; inp.dataset.done = 1;
+        m.note = inp.value.trim();
+        await api(`/api/bookmarks/${m.id}`, { method: "PATCH", json: { note: m.note } }).catch(() => {});
+        this.openPanel("marks");
+      };
+      inp.onkeydown = (e) => { if (e.key === "Enter") saveNote(); if (e.key === "Escape") { e.stopPropagation(); inp.dataset.done = 1; this.openPanel("marks"); } };
+      inp.onblur = saveNote;
+    }
+  }
+
+  // ---------------------------------------------------------------- saving + syncing the place
   save(now = false) {
+    if (!this.n) return;
     store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now() });
+    if (!this.dirty) return;   // nothing new here: never overwrite progress made on another device
     if (!now && Date.now() - this.lastSave < 15000) return;
-    this.lastSave = Date.now();
-    fetch(`/api/books/${this.book.id}/position`, { method: "PUT", keepalive: true, headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sentence: this.i, total: this.n }) }).catch(() => {});
+    this.lastSave = Date.now(); this.dirty = false;
+    const body = { sentence: this.i, total: this.n, chapter: this.chapters[this.sents[this.i].c]?.title || "",
+      left: Math.round(this.secondsBetween(this.i, this.n)), session };
+    fetch(`/api/books/${this.book.id}/position`, { method: "PUT", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then((r) => r.json()).then((j) => { if (j.updated) this.serverUpdated = j.updated; }).catch(() => {});
+  }
+  async sync() {   // back on this tab: if another device has listened further since, continue from there
+    if (this.playing) return;
+    try {
+      const { position: p } = await api(`/api/books/${this.book.id}/position`);
+      if (p && p.session !== session && p.updated > this.serverUpdated && p.sentence !== this.i && !this.playing) {
+        this.serverUpdated = p.updated;
+        this.run++; this.paused = null; this.waitCancel?.(); this.ms?.stop(); this.system?.stop();
+        this.i = Math.min(p.sentence, this.n - 1); this.show(this.i); this.setPlaying(false);
+        store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now() });
+        this.flash("Moved to where you stopped on your other device");
+      }
+    } catch { /* offline: keep this device's place */ }
   }
   async wake() {   // keep the screen on while the text is being read
     try {
@@ -646,38 +921,55 @@ class Player {
     const set = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch { /* unsupported action */ } };
     set("play", () => this.play()); set("pause", () => this.pause());
     set("previoustrack", () => this.chapter(-1)); set("nexttrack", () => this.chapter(1));
-    set("seekbackward", () => this.seek(this.i - 1)); set("seekforward", () => this.seek(this.i + 1));
+    set("seekbackward", () => this.skip(-SKIP_SEC)); set("seekforward", () => this.skip(SKIP_SEC));
   }
-  idle(on) { this.el.reader.classList.toggle("idle", on && this.playing && this.el.menu.hidden); }
+  idle(on) { this.el.reader.classList.toggle("idle", on && this.playing && this.el.menu.hidden && this.el.panel.hidden); }
   wakeUi() { this.idle(false); clearTimeout(this.idleT); this.idleT = setTimeout(() => this.idle(true), 2800); }
   bind() {
     const e = this.el;
-    e.play.onclick = () => this.toggle();
     const touch = mobile || matchMedia("(hover: none)").matches;
-    e.reader.addEventListener("click", (ev) => { if (touch && e.reader.classList.contains("idle") && !ev.target.closest("#stage")) this.wakeUi(); });
+    e.play.onclick = () => this.toggle();
+    e.rew.onclick = () => this.skip(-SKIP_SEC);
+    e.ffw.onclick = () => this.skip(SKIP_SEC);
     e.speed.onclick = () => this.speed();
-    e.voice.onclick = (ev) => { ev.stopPropagation(); this.menu(); };
-    e.menu.onclick = (ev) => { const b = ev.target.closest("[data-v]"); if (b) this.chooseVoice(b.dataset.v); };
+    e.mark.onclick = () => this.toggleMark();
+    e.voice.onclick = (ev) => { ev.stopPropagation(); this.openMenu("voice"); };
+    e.sleep.onclick = (ev) => { ev.stopPropagation(); this.openMenu("sleep"); };
+    e.chap.onclick = () => this.openPanel("contents");
+    e.toc.onclick = () => this.openPanel("contents");
+    e.panel.onclick = (ev) => this.panelClick(ev);
+    e.menu.onclick = (ev) => {
+      const b = ev.target.closest("button");
+      if (!b) return;
+      if (b.dataset.v) this.chooseVoice(b.dataset.v);
+      else if (b.dataset.size) this.textSize(b.dataset.size);
+      else if (b.dataset.sleep) this.setSleep(b.dataset.sleep === "chapter" || b.dataset.sleep === "off" ? b.dataset.sleep : +b.dataset.sleep);
+    };
+    e.reader.addEventListener("click", (ev) => { if (touch && e.reader.classList.contains("idle") && !ev.target.closest("#stage")) this.wakeUi(); });
     e.seek.oninput = () => {   // preview where the slider is
       const i = +e.seek.value, s = this.sents[i];
       e.seek.style.setProperty("--p", `${(100 * i) / Math.max(1, this.n - 1)}%`);
-      e.pct.textContent = `${Math.floor((100 * i) / Math.max(1, this.n))}%`;
-      if (s) e.chap.textContent = this.chapters[s.c]?.title || "";
+      if (s) { e.chap.textContent = this.chapters[s.c]?.title || ""; e.left.textContent = `${Math.floor((100 * i) / Math.max(1, this.n - 1))}%`; }
     };
     e.seek.onchange = () => this.seek(+e.seek.value);
     e.stage.onclick = () => { if (touch) { const hid = e.reader.classList.contains("idle"); this.idle(!hid); if (hid) this.wakeUi(); } else this.toggle(); };
     this.onKey = (ev) => {
-      if (ev.target.closest && ev.target.closest("input,textarea")) { if (ev.key !== " ") return; }
+      if (ev.target.closest && ev.target.closest("input,textarea")) return;
+      if (!e.panel.hidden) { if (ev.key === "Escape") this.closePanel(); return; }
       if (ev.key === " " || ev.key === "k") { ev.preventDefault(); this.toggle(); }
       else if (ev.key === "ArrowRight") { ev.preventDefault(); ev.shiftKey ? this.chapter(1) : this.seek(this.i + 1); }
       else if (ev.key === "ArrowLeft") { ev.preventDefault(); ev.shiftKey ? this.chapter(-1) : this.seek(this.i - 1); }
+      else if (ev.key === "j") this.skip(-SKIP_SEC);
+      else if (ev.key === "l") this.skip(SKIP_SEC);
+      else if (ev.key === "b") this.toggleMark();
+      else if (ev.key === "c") this.openPanel("contents");
       else if (ev.key === "Escape") { if (!e.menu.hidden) e.menu.hidden = true; else location.hash = "#/"; }
       else return;
       this.wakeUi();
     };
     this.onMove = () => this.wakeUi();
-    this.onHide = () => { if (document.visibilityState === "hidden") this.save(true); else if (this.playing) this.wake(); };
-    this.onDoc = (ev) => { if (!e.menu.hidden && !ev.target.closest("#menu,#voice")) e.menu.hidden = true; };
+    this.onHide = () => { if (document.visibilityState === "hidden") this.save(true); else { if (this.playing) this.wake(); this.sync(); } };
+    this.onDoc = (ev) => { if (!e.menu.hidden && !ev.target.closest("#menu,#voice,#sleep")) e.menu.hidden = true; };
     addEventListener("keydown", this.onKey);
     addEventListener("pointermove", this.onMove);
     addEventListener("click", this.onDoc);
@@ -686,7 +978,8 @@ class Player {
   }
   close() {
     this.save(true);
-    this.run++; this.playing = false;
+    this.run++; this.playing = false; this.waitCancel?.();
+    clearInterval(this.ticker);
     this.ms?.destroy(); this.system?.stop();
     if (this.lock) this.lock.release();
     clearTimeout(this.idleT);

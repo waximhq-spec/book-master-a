@@ -7,11 +7,15 @@ Black screen. White text. Audio playing. Text following the voice.
 ## Using it
 
 - **Add a book**: click *Add a book* or drop a file on the page. The file is read in your browser; only its text is stored.
-- **Listen**: play/pause, the progress line to jump anywhere, the speed button (0.75× to 2×), and the voice button.
-- **Keys**: Space = play/pause, ← → = previous/next sentence, Shift + ← → = previous/next chapter, Esc = back to your books.
-- Controls fade away while the book is playing. Move the mouse (or tap, on a phone) to bring them back.
-- Your place is remembered on this device and on the server, so you can continue on another device.
-- The first time you open a book it starts at the first real chapter, after the cover, contents and other front matter.
+- **Library**: *Continue listening* at the top takes you back to the last book. Every book shows a thin progress line. Hover a book to edit its title and author, or remove it. A search box appears once you have six or more books.
+- **Player**: play/pause, back and forward 15 seconds, the progress line to jump anywhere, speed (0.75× to 2×), the sleep timer, the voice (with text size), and the bookmark button.
+- **Contents**: tap the chapter name at the top, or *Contents*. Every chapter shows its progress line, a check mark when finished, and its length. The *Bookmarks* tab lists saved sentences; tap one to jump there, or add a note.
+- **Time left**: in this chapter, in the whole book, and when you'll finish at the current speed. It is measured from the real length of the audio you've heard, not just a word count.
+- **Sleep timer**: 5 to 60 minutes, or the end of the chapter. The button shows the countdown.
+- **Keys**: Space play/pause · ← → sentence · Shift ← → chapter · J / L back/forward 15 s · B bookmark · C contents · Esc back.
+- Speed and voice are remembered per book. There is a short pause between chapters.
+- Your place is saved on this device and on the server. When you come back to a tab after listening on another device, it moves to where you stopped there, and a device that was only left open never overwrites newer progress.
+- If something else pauses the audio (a phone call, headphones unplugged), the player shows it as paused and continues from the same point.
 
 ## Voices
 

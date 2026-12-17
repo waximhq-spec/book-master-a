@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -81,9 +82,11 @@ def get_book(c, book_id: int) -> dict:
     return b
 
 
-def position(c, book_id: int) -> dict:
-    r = c.execute("SELECT sentence, total, updated FROM positions WHERE book_id=?", (book_id,)).fetchone()
-    return {"sentence": r["sentence"], "total": r["total"], "updated": r["updated"]} if r else None
+def position(c, book_id: int) -> dict | None:
+    r = c.execute("SELECT sentence, total, updated, info FROM positions WHERE book_id=?", (book_id,)).fetchone()
+    if not r:
+        return None
+    return {"sentence": r["sentence"], "total": r["total"], "updated": r["updated"], **db.loads(r["info"], {})}
 
 
 # ---------------------------------------------------------------- library
@@ -91,15 +94,17 @@ def position(c, book_id: int) -> dict:
 @app.get("/api/books")
 def books():
     with conn() as c:
-        pos = {r["book_id"]: dict(r) for r in c.execute("SELECT book_id, sentence, total FROM positions")}
+        pos = {r["book_id"]: dict(r) for r in c.execute("SELECT book_id, sentence, total, updated, info FROM positions")}
         out = []
         for b in c.execute("SELECT id, title, author, source, meta, added FROM books WHERE full_text=1 ORDER BY added DESC"):
             meta = db.loads(b["meta"], {})
             if meta.get("incomplete"):
                 continue
             p = pos.get(b["id"])
+            info = db.loads(p["info"], {}) if p else {}
             out.append({"id": b["id"], "title": b["title"], "author": b["author"], "kind": b["source"],
-                        "words": meta.get("words"),
+                        "words": meta.get("words"), "listened": p["updated"] if p else None,
+                        "chapter": info.get("chapter", ""), "left": info.get("left"),
                         "progress": round(p["sentence"] / p["total"], 4) if p and p["total"] else 0})
         return out
 
@@ -121,17 +126,99 @@ def book(book_id: int):
 class PositionReq(BaseModel):
     sentence: int = Field(ge=0)
     total: int = Field(ge=0)
+    chapter: str = Field("", max_length=200)   # shown under "Continue listening"
+    left: float | None = Field(None, ge=0)     # seconds of narration left, at normal speed
+    session: str = Field("", max_length=40)    # which open tab/device saved it
+
+
+@app.get("/api/books/{book_id}/position")
+def get_position(book_id: int):
+    with conn() as c:
+        get_book(c, book_id)
+        return {"position": position(c, book_id)}
 
 
 @app.put("/api/books/{book_id}/position")
 def save_position(book_id: int, req: PositionReq):
+    info = json.dumps({"chapter": req.chapter, "left": req.left, "session": req.session})
     with conn() as c:
         get_book(c, book_id)
+        now = db.now()
         with db._lock:
             c.execute("DELETE FROM positions WHERE book_id=?", (book_id,))
-            c.execute("INSERT INTO positions(book_id, sentence, total, updated) VALUES (?,?,?,?)",
-                      (book_id, req.sentence, req.total, db.now()))
+            c.execute("INSERT INTO positions(book_id, sentence, total, updated, info) VALUES (?,?,?,?,?)",
+                      (book_id, req.sentence, req.total, now, info))
             c.commit()
+        return {"ok": True, "updated": now}
+
+
+class BookEdit(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    author: str = Field("", max_length=200)
+
+
+@app.patch("/api/books/{book_id}")
+def edit_book(book_id: int, req: BookEdit):
+    with conn() as c:
+        get_book(c, book_id)
+        c.execute("UPDATE books SET title=?, author=? WHERE id=?", (req.title.strip(), req.author.strip(), book_id))
+        c.commit()
+        return {"ok": True}
+
+
+# ---------------------------------------------------------------- bookmarks
+
+class BookmarkReq(BaseModel):
+    sentence: int = Field(ge=0)
+    text: str = Field(min_length=1, max_length=1000)
+    chapter: str = Field("", max_length=200)
+    note: str = Field("", max_length=1000)
+
+
+def bookmark_rows(c, book_id: int) -> list[dict]:
+    return [dict(r) for r in c.execute("SELECT id, sentence, text, chapter, note, created FROM bookmarks "
+                                       "WHERE book_id=? ORDER BY sentence", (book_id,))]
+
+
+@app.get("/api/books/{book_id}/bookmarks")
+def bookmarks(book_id: int):
+    with conn() as c:
+        get_book(c, book_id)
+        return bookmark_rows(c, book_id)
+
+
+@app.post("/api/books/{book_id}/bookmarks")
+def add_bookmark(book_id: int, req: BookmarkReq):
+    with conn() as c:
+        get_book(c, book_id)
+        old = c.execute("SELECT id FROM bookmarks WHERE book_id=? AND sentence=?", (book_id, req.sentence)).fetchone()
+        if old:
+            return {"id": old["id"], "duplicate": True}
+        cur = c.execute("INSERT INTO bookmarks(book_id, sentence, text, chapter, note, created) VALUES (?,?,?,?,?,?)",
+                        (book_id, req.sentence, req.text, req.chapter, req.note, db.now()))
+        c.commit()
+        return {"id": cur.lastrowid, "duplicate": False}
+
+
+class NoteReq(BaseModel):
+    note: str = Field("", max_length=1000)
+
+
+@app.patch("/api/bookmarks/{bookmark_id}")
+def edit_bookmark(bookmark_id: int, req: NoteReq):
+    with conn() as c:
+        if not c.execute("SELECT id FROM bookmarks WHERE id=?", (bookmark_id,)).fetchone():
+            raise HTTPException(404, "bookmark not found")
+        c.execute("UPDATE bookmarks SET note=? WHERE id=?", (req.note.strip(), bookmark_id))
+        c.commit()
+        return {"ok": True}
+
+
+@app.delete("/api/bookmarks/{bookmark_id}")
+def delete_bookmark(bookmark_id: int):
+    with conn() as c:
+        c.execute("DELETE FROM bookmarks WHERE id=?", (bookmark_id,))
+        c.commit()
         return {"ok": True}
 
 
