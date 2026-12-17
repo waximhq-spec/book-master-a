@@ -29,7 +29,7 @@ SCHEMA_CHAPTER = """Return JSON with exactly these keys:
  "evidence": [{"kind": "example|case study|research|data|story|analogy", "description": "specific enough to remember: who, what, result", "supports": "which claim it supports", "ref": ""}],
  "details": ["critical nuances, caveats, exceptions, distinctions the author draws (with ref)"],
  "applications": [{"action": "practical use", "basis": "author|interpretation"}],
- "takeaways": ["the points a reader must remember"],
+ "takeaways": ["EVERY important point a reader must remember, in the author's order, each one plain sentence (the reader may read only this list, so leave nothing important out)"],
  "ai_interpretation": "your own brief commentary: significance, tensions, how it connects to wider ideas. Clearly your view, not the author's.",
  "flashcards": [{"front": "question testing an important idea", "back": "concise accurate answer", "ref": ""}],
  "quiz": [{"question": "", "options": ["", "", "", ""], "answer": 0, "explanation": "why, with the author's reasoning", "ref": "", "kind": "recall|understanding|application"}]

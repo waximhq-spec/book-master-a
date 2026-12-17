@@ -334,7 +334,7 @@ function progressHtml(s) {
 }
 
 // ------------------------------------------------------------------ chapter
-const TABS = [["explain", "Explanation"], ["concepts", "Concepts"], ["arguments", "Arguments"], ["evidence", "Evidence & examples"],
+const TABS = [["brief", "In brief"], ["explain", "Full explanation"], ["concepts", "Concepts"], ["arguments", "Arguments"], ["evidence", "Evidence & examples"],
   ["details", "Critical details"], ["apply", "Applications"], ["takeaways", "Takeaways"], ["source", "Source text"]];
 async function viewChapter(cid) {
   const ch = await api(`/api/chapters/${cid}?text=true`), b = current.book;
@@ -363,11 +363,20 @@ async function viewChapter(cid) {
   };
   main.querySelectorAll("[data-tab]").forEach((t) => t.onclick = () => show(t.dataset.tab));
   $("#redo").onclick = () => confirm("Send this chapter to the model again? Its flashcards and quiz questions will be replaced.") && runAnalysis({ chapterId: cid, force: true, overview: false });
-  show("explain");
+  show("brief");
 }
 function chapterPane(k, a, ch, b) {
   const L = (arr, f, empty) => arr.length ? `<ul class="items">${arr.map(f).join("")}</ul>` : `<p class="sub">${empty}</p>`;
   switch (k) {
+    case "brief": {
+      const S = (h, body) => body ? `<h2>${h}</h2>${body}` : "";
+      const pts = (a.takeaways || []).length ? `<ol class="brief">${a.takeaways.map((t) => `<li>${inline(t)}</li>`).join("")}</ol>` : "";
+      const terms = (a.concepts || []).length ? `<ul class="items">${a.concepts.map((c) => `<li><div class="h">${esc(c.term)}${ref(c.ref)}</div><div class="b">${inline(c.definition)}</div></li>`).join("")}</ul>` : "";
+      const ex = (a.evidence || []).length ? `<ul class="items">${a.evidence.slice(0, 3).map((x) => `<li><div class="kind">${esc(x.kind)}</div><div class="b">${inline(x.description)}${ref(x.ref)}</div></li>`).join("")}</ul>` : "";
+      const care = (a.details || []).length ? `<ul class="items">${a.details.map((d) => `<li><div class="b">${inline(d)}</div></li>`).join("")}</ul>` : "";
+      const use = (a.applications || []).length ? `<ul class="items">${a.applications.map((x) => `<li><div class="b">${basisTag(/interp/i.test(x.basis) ? "interp" : "book")} ${inline(x.action)}</div></li>`).join("")}</ul>` : "";
+      return `<p class="sub">The whole chapter on one screen. Open the other tabs for the full detail.</p>${S("What to remember", pts)}${S("Key terms", terms)}${S("Best examples", ex)}${S("Don't miss", care)}${S("How to use it", use)}`;
+    }
     case "explain": return `<div class="prose">${paras(a.explanation)}</div>${a.ai_interpretation ? `<h2>The AI's interpretation</h2><div class="interp-block prose"><span class="tag interp">Interpretation</span>${paras(a.ai_interpretation)}</div>` : ""}`;
     case "concepts": return L(a.concepts, (c) => `<li><div class="h">${esc(c.term)}${ref(c.ref)}</div><div class="b">${inline(c.definition)}</div></li>`, "No defined concepts in this chapter.");
     case "arguments": return L(a.arguments, (x) => `<li><div class="h">${basisTag(x.basis)} ${inline(x.claim)}${ref(x.ref)}</div><div class="b">${inline(x.reasoning)}</div></li>`, "No arguments found.");

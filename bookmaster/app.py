@@ -97,7 +97,7 @@ def status():
 
 PRESETS = {
     "gemini": {"BOOKMASTER_LLM": "openai", "OPENAI_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
-               "default_model": "gemini-2.5-flash", "key": "OPENAI_API_KEY"},
+               "default_model": "gemini-3.5-flash-lite", "key": "OPENAI_API_KEY"},
     "anthropic": {"BOOKMASTER_LLM": "anthropic", "default_model": "claude-haiku-5-5", "key": "ANTHROPIC_API_KEY"},
     "openai": {"BOOKMASTER_LLM": "openai", "OPENAI_BASE_URL": "https://api.openai.com/v1",
                "default_model": "gpt-4o-mini", "key": "OPENAI_API_KEY"},

@@ -161,3 +161,5 @@ textarea { width: 100%; font: inherit; resize: vertical; }
   .grades { grid-template-columns: repeat(2, 1fr); }
   .mrow .n { width: 40%; }
 }
+
+.brief { padding-left: 22px; } .brief li { margin: 0 0 12px; line-height: 1.55; }

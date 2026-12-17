@@ -222,7 +222,7 @@ def test_settings_saved_in_database_and_applied(monkeypatch):
     r = client.post("/api/settings", json={"preset": "gemini", "api_key": ""})
     assert r.status_code == 400
     r = client.post("/api/settings", json={"preset": "gemini", "api_key": "AIza-test-key-1234"}).json()
-    assert r["llm"]["configured"] and r["llm"]["model"] == "gemini-2.5-flash"
+    assert r["llm"]["configured"] and r["llm"]["model"] == "gemini-3.5-flash-lite"
     s = client.get("/api/settings").json()
     assert s["preset"] == "gemini" and s["key_hint"] == "…1234" and "AIza" not in str(s)
     # saving again without a new key keeps the stored one
