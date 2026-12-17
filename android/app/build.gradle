@@ -7,7 +7,7 @@ android {
         applicationId 'app.bookmaster.reader'
         minSdk 26
         targetSdk 34
-        versionCode (project.findProperty('vc') ?: '1').toInteger()
+        versionCode Integer.parseInt((project.findProperty('vc') ?: '1').toString())
         versionName "1.${project.findProperty('vc') ?: '0'}"
     }
     signingConfigs {
