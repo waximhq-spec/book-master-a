@@ -34,6 +34,29 @@ function route() {
 }
 addEventListener("hashchange", route);
 
+// ================================================================== Gemini tidy-up (PDF books)
+// Runs in the background, one chunk per request, while any page of the app is open. Progress is
+// announced with a "polish" event; the tidied text is used the next time the book is opened.
+const polishing = new Map();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function polishBook(id) {
+  if (polishing.has(id)) return;
+  polishing.set(id, null);
+  (async () => {
+    try {
+      for (;;) {
+        const r = await post(`/api/books/${id}/polish`, {}, 3);
+        if (r.wait) { await sleep(r.wait * 1000); continue; }
+        polishing.set(id, r);
+        dispatchEvent(new CustomEvent("polish", { detail: { id, ...r } }));
+        if (r.finished) break;
+      }
+    } catch (e) { dispatchEvent(new CustomEvent("polish", { detail: { id, error: e.message } })); }
+    finally { polishing.delete(id); }
+  })();
+}
+const polishText = (p) => `Tidying the text with Gemini · ${p.total ? Math.floor((100 * p.done) / p.total) : 0}%`;
+
 // ================================================================== library
 let libraryBooks = [];
 async function library() {
@@ -62,13 +85,21 @@ async function library() {
   if (libraryBooks.length >= 6) { $("#search").hidden = false; $("#search").oninput = () => drawBooks(); }
   drawBooks();
   $("#books").onclick = bookAction;
+  for (const b of libraryBooks) if (b.polish?.state === "pending") polishBook(b.id);
 }
+addEventListener("polish", (e) => {   // keep the library line up to date while Gemini works
+  const b = libraryBooks.find((x) => x.id === e.detail.id);
+  if (!b || e.detail.error) return;
+  b.polish = { state: e.detail.finished ? (e.detail.off ? "off" : "done") : "pending", done: e.detail.done, total: e.detail.total };
+  if (!player && $("#books")) drawBooks();
+});
 function drawBooks() {
   const q = ($("#search")?.value || "").trim().toLowerCase();
   const list = libraryBooks.filter((b) => !q || `${b.title} ${b.author}`.toLowerCase().includes(q));
   $("#books").innerHTML = list.length ? list.map((b) => {
     const p = b.progress || 0;
-    const info = [b.author, p >= 0.999 ? "Finished" : p ? `${Math.floor(p * 100)}%` : (b.words ? dur((b.words * 0.38)) : "")].filter(Boolean).join(" · ");
+    const tidy = b.polish?.state === "pending" ? polishText(polishing.get(b.id) || b.polish) : "";
+    const info = [b.author, p >= 0.999 ? "Finished" : p ? `${Math.floor(p * 100)}%` : (b.words ? dur((b.words * 0.38)) : ""), tidy].filter(Boolean).join(" · ");
     return `<li data-id="${b.id}"><a href="#/read/${b.id}"><span class="t">${esc(b.title)}</span><span class="m">${esc(info)}</span>
       ${p ? `<span class="bar"><i style="width:${(p * 100).toFixed(1)}%"></i></span>` : ""}</a>
       <span class="acts"><button class="lnk" data-edit="${b.id}">Edit</button><button class="del" data-del="${b.id}" aria-label="Remove ${esc(b.title)}">×</button></span></li>`;
@@ -126,6 +157,7 @@ async function addBook(f) {
       }
       await flush();
       await post(`/api/ingest/${start.id}/finish`, { outline: book.outline });
+      if (kind === "pdf") polishBook(start.id);
     }
     location.hash = `#/read/${start.id}`;
   } catch (e) {
@@ -310,7 +342,7 @@ const ENDS = /[.!?…:;"”’)\]]$/;
 
 // Split page text into paragraphs and headings. PDF text has a line break at the end of every line,
 // so a short line without end punctuation, between complete sentences, is taken as a heading.
-function blocks(text) {
+function blocks(text, pdf = false) {
   const lines = text.split("\n"), out = [];
   const lens = lines.map((l) => l.trim().length).filter((n) => n > 20).sort((a, b) => a - b);
   const typical = lens.length >= 5 ? lens[Math.floor(lens.length / 2)] : Infinity;   // usual line width on this page
@@ -320,12 +352,15 @@ function blocks(text) {
     const l = lines[k].trim();
     if (!l) { flush(); head = false; continue; }
     const next = (lines[k + 1] || "").trim();
+    if (head && !cur.length && /^(\d{1,3}|[IVXLC]{1,6})$/.test(out[out.length - 1]) && l.length <= 90 && !/^[a-z]/.test(l)) { out[out.length - 1] = `Chapter ${out[out.length - 1]}: ${l}`; continue; }   // "3" + "How to Build…"
     if (head && !cur.length && l.length <= 40 && !/[.!?,;:]$/.test(l) && !/^[a-z]/.test(l) && next && !/^[a-z]/.test(next)
         && (out[out.length - 1] + " " + l).length <= 90) { out[out.length - 1] += " " + l; continue; }
     const heading = l.length <= Math.min(70, typical * 0.6) && l.split(/\s+/).length <= 10 && !/[.!?,;:"”’]$/.test(l) && !/^[a-z]/.test(l)
       && (!cur.length || ENDS.test(cur[cur.length - 1])) && (!next || /^[A-Z0-9“"‘'(]/.test(next));
     if (heading) { flush(); out.push(l); head = true; continue; }
     cur.push(l); head = false;
+    // PDF: a clearly short line that ends a sentence, followed by a capital, ends the paragraph
+    if (pdf && typical !== Infinity && ENDS.test(l) && l.length < typical * 0.75 && /^[A-Z“"‘(]/.test(next)) flush();
   }
   flush();
   return out;
@@ -360,6 +395,18 @@ function tidy(t) {
   return t.replace(/([a-z]{3}|[.,;:!?”’"])\d{1,3}(?=\s|$)/g, "$1")   // footnote numbers glued to words
     .replace(/\s+/g, " ").trim();
 }
+// One chapter's text. PDF pages are joined first, so a sentence that runs onto the next page stays whole
+// (otherwise "…there is" and "no longer a need…" would be read as two separate sentences).
+function chapterText(book, first, end) {
+  const pages = book.pages.slice(first, end);
+  if (book.kind === "pdf") {
+    return pages.map((t) => (t || "").replace(/\n\s*\n/g, "\n").trim()).join("\n")   // older uploads: a blank line after every line
+      .replace(/(\w)-\n([a-z])/g, "$1$2");                                              // a word hyphenated across lines or pages
+  }
+  return pages.reduce((all, t) => (!all ? t : all + (/[.!?…"”’)\]]\s*$/.test(all) ? "\n\n" : " ") + t), "");
+}
+// Text tidied by Gemini: paragraphs separated by blank lines, headings marked with "## ".
+const polishedBlocks = (text) => text.split(/\n\s*\n/).map((b) => b.replace(/^#+\s*/, "").replace(/\s*\n\s*/g, " ").trim()).filter(Boolean);
 function buildSentences(book) {
   let chapters = (book.chapters || []).filter((c) => c.first < book.pages.length);
   if (!chapters.length || chapters[0].first > 0) chapters = [{ title: book.title, first: 0, matter: !!chapters.length }, ...chapters];
@@ -368,11 +415,9 @@ function buildSentences(book) {
   chapters.forEach((ch, k) => {
     starts.push(sents.length);
     const end = k + 1 < chapters.length ? chapters[k + 1].first : book.pages.length;
-    for (let p = ch.first; p < end; p++) {
-      // PDF text has no real paragraph gaps (older uploads have a blank line after every line)
-      const text = book.kind === "pdf" ? (book.pages[p] || "").replace(/\n\s*\n/g, "\n") : book.pages[p] || "";
-      for (const b of blocks(text)) { para++; for (const s of sentencesOf(tidy(b))) if (/\w/.test(s)) sents.push({ t: s, c: k, p: para }); }
-    }
+    const polished = ch.ord != null && book.polished?.[ch.ord];
+    const bl = polished ? polishedBlocks(polished) : blocks(chapterText(book, ch.first, end), book.kind === "pdf");
+    for (const b of bl) { para++; for (const s of sentencesOf(tidy(b))) if (/\w/.test(s)) sents.push({ t: s, c: k, p: para }); }
   });
   // passages spoken in one request: a paragraph, or a part of a long one (never across chapters)
   const groups = [], gOf = new Int32Array(sents.length);
@@ -607,18 +652,28 @@ class Player {
     this.spw = store.get(`spw:${this.engineName}`, 0.38);
     this.playing = false; this.run = 0; this.lastSave = 0; this.startAt = 0; this.sleep = null; this.dirty = false;
     this.serverUpdated = book.position?.updated || 0;
+    this.version = "s2|" + Object.keys(book.polished || {}).sort((a, b) => a - b).join(",");   // which text the sentence numbers refer to
     this.i = this.startPos();
     document.title = book.title;
     this.render();
     this.show(this.i, false);
     this.bind();
     this.media();
+    if (book.polish?.state === "pending") {
+      polishBook(book.id);
+      this.flash("Gemini is tidying this book's text in the background. You'll hear it the next time you open the book.");
+    }
   }
   startPos() {
     const local = store.get(`pos:${this.book.id}`), server = this.book.position;
-    let i = null;
-    if (local && (!server || local.t / 1000 >= server.updated - 1)) i = local.i;
-    else if (server) i = server.sentence;
+    let saved = null;
+    if (local && (!server || local.t / 1000 >= server.updated - 1)) saved = { i: local.i, ch: local.ch, f: local.f, v: local.v };
+    else if (server) saved = { i: server.sentence, ch: server.ch, f: server.frac, v: server.v };
+    let i = saved ? saved.i : null;
+    // the text changed since (tidied by Gemini): same chapter, same distance into it
+    if (saved && saved.v !== this.version && saved.ch != null && saved.ch < this.starts.length) {
+      i = this.starts[saved.ch] + Math.round((saved.f || 0) * (this.ends[saved.ch] - this.starts[saved.ch]));
+    }
     if (i == null) {   // first time: skip the cover, contents and other front matter
       const k = this.chapters.findIndex((c) => !c.matter && !/front matter/i.test(c.title));
       i = k > 0 ? this.starts[k] : 0;
@@ -674,7 +729,7 @@ class Player {
   }
   labelVoice() { this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === this.voice)[1] : "Device"; this.el.voice.title = this.engineName === "microsoft" && isStory(this.voice) ? "Storyteller voice" : ""; }
   status(t) { if (this.el) this.el.status.textContent = t || ""; }
-  flash(t) { this.status(t); clearTimeout(this.flashT); this.flashT = setTimeout(() => { if (this.el.status.textContent === t) this.status(""); }, 2200); }
+  flash(t) { this.status(t); clearTimeout(this.flashT); this.flashT = setTimeout(() => { if (this.el.status.textContent === t) this.status(""); }, Math.max(2200, t.length * 70)); }
   show(i, animate = true) {
     const s = this.sents[i];
     if (!s) return;
@@ -902,11 +957,16 @@ class Player {
     p.innerHTML = `<header><div class="tabs"><button data-tab="contents" class="${tab === "contents" ? "on" : ""}">Contents</button>
       <button data-tab="marks" class="${tab === "marks" ? "on" : ""}">Bookmarks${this.marks.length ? ` · ${this.marks.length}` : ""}</button></div>
       <button class="close" data-close aria-label="Close">×</button></header>
-      <p class="sub">${esc(this.book.title)}${tab === "contents" ? ` · ${this.chapters.length} chapters · ${dur(this.secondsBetween(0, this.n) / this.rate)}` : ""}</p>${body}`;
+      <p class="sub">${esc(this.book.title)}${tab === "contents" ? ` · ${this.chapters.length} chapters · ${dur(this.secondsBetween(0, this.n) / this.rate)}` : ""}${this.polishNote()}</p>${body}`;
     p.hidden = false;
     this.el.reader.classList.add("panel-open");
     this.idle(false);
     if (tab === "contents") p.querySelector(".cur")?.scrollIntoView({ block: "center" });
+  }
+  polishNote() {
+    const p = polishing.get(this.book.id) || (this.book.polish?.state === "pending" ? this.book.polish : null);
+    if (p && !p.finished) return ` · ${polishText(p)}`;
+    return Object.keys(this.book.polished || {}).length ? " · Text tidied by Gemini" : "";
   }
   closePanel() { this.el.panel.hidden = true; this.el.reader.classList.remove("panel-open"); }
   async panelClick(ev) {
@@ -938,14 +998,19 @@ class Player {
   }
 
   // ---------------------------------------------------------------- saving + syncing the place
+  place() {   // chapter and how far into it, so the place survives a change of text
+    const c = this.sents[this.i].c, len = Math.max(1, this.ends[c] - this.starts[c]);
+    return { ch: c, frac: Math.min(1, (this.i - this.starts[c]) / len), v: this.version };
+  }
   save(now = false) {
     if (!this.n) return;
-    store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now() });
+    const pl = this.place();
+    store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now(), ch: pl.ch, f: pl.frac, v: pl.v });
     if (!this.dirty) return;   // nothing new here: never overwrite progress made on another device
     if (!now && Date.now() - this.lastSave < 15000) return;
     this.lastSave = Date.now(); this.dirty = false;
     const body = { sentence: this.i, total: this.n, chapter: this.chapters[this.sents[this.i].c]?.title || "",
-      left: Math.round(this.secondsBetween(this.i, this.n)), session };
+      left: Math.round(this.secondsBetween(this.i, this.n)), session, ...pl };
     fetch(`/api/books/${this.book.id}/position`, { method: "PUT", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
       .then((r) => r.json()).then((j) => { if (j.updated) this.serverUpdated = j.updated; }).catch(() => {});
   }
@@ -957,7 +1022,8 @@ class Player {
         this.serverUpdated = p.updated;
         this.run++; this.paused = null; this.waitCancel?.(); this.ms?.stop(); this.system?.stop();
         this.i = Math.min(p.sentence, this.n - 1); this.show(this.i); this.setPlaying(false);
-        store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now() });
+        const pl = this.place();
+        store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now(), ch: pl.ch, f: pl.frac, v: pl.v });
         this.flash("Moved to where you stopped on your other device");
       }
     } catch { /* offline: keep this device's place */ }
@@ -1022,6 +1088,11 @@ class Player {
     };
     this.onMove = () => this.wakeUi();
     this.onHide = () => { if (document.visibilityState === "hidden") this.save(true); else { if (this.playing) this.wake(); this.sync(); } };
+    this.onPolish = (ev) => {
+      if (ev.detail.id !== this.book.id) return;
+      if (ev.detail.finished && !ev.detail.off && !ev.detail.error) this.flash("Gemini has finished tidying this book. Reopen it to hear the tidied text.");
+    };
+    addEventListener("polish", this.onPolish);
     this.onDoc = (ev) => { if (!e.menu.hidden && !ev.target.closest("#menu,#voice,#sleep")) e.menu.hidden = true; };
     addEventListener("keydown", this.onKey);
     addEventListener("pointermove", this.onMove);
@@ -1039,6 +1110,7 @@ class Player {
     removeEventListener("keydown", this.onKey);
     removeEventListener("pointermove", this.onMove);
     removeEventListener("click", this.onDoc);
+    removeEventListener("polish", this.onPolish);
     document.removeEventListener("visibilitychange", this.onHide);
     if ("mediaSession" in navigator) for (const a of ["play", "pause", "previoustrack", "nexttrack", "seekbackward", "seekforward"]) { try { navigator.mediaSession.setActionHandler(a, null); } catch { /* */ } }
   }

@@ -17,6 +17,13 @@ Black screen. White text. Audio playing. Text following the voice.
 - Your place is saved on this device and on the server. When you come back to a tab after listening on another device, it moves to where you stopped there, and a device that was only left open never overwrites newer progress.
 - If something else pauses the audio (a phone call, headphones unplugged), the player shows it as paused and continues from the same point.
 
+## Clean narration for PDFs
+
+Text taken out of a PDF has a line break after every printed line, words split across lines and pages, running headers and page numbers. Two things make it read like an audiobook instead of disconnected bits:
+
+- **Always:** each chapter is read as one continuous text, so a sentence that runs onto the next page stays whole ("…there is / no longer a need…" is one sentence), hyphenated words are rejoined, short lines between sentences are read as headings, and a chapter number is read with its title ("Chapter 3: How to Build…").
+- **Gemini tidy-up:** after a PDF is added, Gemini rebuilds its real paragraphs and headings chapter by chapter, in the background, and removes page junk. It is told to keep every word; each answer is compared with the original, and if words were changed, dropped or added, that part keeps the book's own text. The library shows the progress ("Tidying the text with Gemini · 40%"), and the tidied text is used the next time you open the book, at the same place in the same chapter. It uses the Gemini key saved by the earlier version of the app, or the `GEMINI_API_KEY` environment variable (optional `GEMINI_MODEL`, default `gemini-3.5-flash-lite`). The book's text is sent to Google for this.
+
 ## Voices
 
 | Voice | What it is | Cost |

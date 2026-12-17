@@ -16,11 +16,11 @@ if os.environ.get("TEST_DATABASE_URL"):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bookmaster import db, ingest, tts  # noqa: E402
+from bookmaster import db, ingest, polish, tts  # noqa: E402
 
 if os.environ.get("DATABASE_URL"):  # start from empty tables
     _c = db.connect()
-    for _t in ("positions", "chapters", "pages", "books"):
+    for _t in ("passages", "bookmarks", "positions", "chapters", "pages", "books"):
         _c.execute(f"DELETE FROM {_t}")
     _c.commit()
     _c.close()
@@ -309,3 +309,84 @@ def test_old_database_gets_new_column(tmp_path, monkeypatch):
     assert "info" in cols and c.execute("SELECT info FROM positions").fetchone()[0] == "{}"
     c.close()
     monkeypatch.setattr(db, "_ready", False)
+
+
+def _pdf_book(seed):
+    pages = []
+    for i in range(8):
+        head = "Chapter 1\n" if i == 0 else "Chapter 2\n" if i == 4 else ""
+        pages.append({"label": str(i + 1), "text": f"THE BRAND GAP\n{head}A brand is a person's gut feel-\ning about a product. "
+                      f"It is not what you say it is, it is what they say it is. There is\n{i + 1}"})
+    return add(seed, "pdf", pages, outline=[{"depth": 0, "title": "Chapter 1", "page": 0},
+                                            {"depth": 0, "title": "Chapter 2", "page": 4},
+                                            {"depth": 0, "title": "Chapter 3", "page": 6}])
+
+
+def test_faithful_check():
+    orig = "A brand is a per-\nson's gut feeling about a\nproduct. 47\nIt is what they say it is."
+    assert polish.faithful(orig, "A brand is a person's gut feeling about a product.\n\nIt is what they say it is.")
+    assert not polish.faithful(orig, "Brands are feelings people have about products.")            # paraphrased
+    assert not polish.faithful(orig, orig + " And that is why you should buy our course today now.")  # added words
+    assert not polish.faithful(orig, "")
+
+
+def test_gemini_polish_flow(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    calls = []
+
+    def fake(key, model, text):
+        calls.append((key, model))
+        body = polish._as_paragraph(text).replace("THE BRAND GAP ", "")
+        return "## Heading\n\n" + body
+    monkeypatch.setattr(polish, "ask_gemini", fake)
+    j = _pdf_book("polish-1")
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert b["polish"]["state"] == "pending" and b["polished"] == {}
+    steps = 0
+    while True:
+        r = client.post(f"/api/books/{j['id']}/polish").json()
+        steps += 1
+        assert steps < 20
+        if r["finished"]:
+            break
+    assert r["done"] == r["total"] >= 3 and calls[0] == ("test-key", polish.DEFAULT_MODEL)
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert b["polish"] == {"state": "done", "done": r["total"], "total": r["total"]}
+    assert set(b["polished"]) == {str(c["ord"]) for c in b["chapters"]}
+    assert b["polished"]["0"].startswith("## Heading\n\n") and "There is" in b["polished"]["0"]
+    assert all(c["ord"] is not None for c in b["chapters"])
+    row = next(x for x in client.get("/api/books").json() if x["id"] == j["id"])
+    assert row["polish"]["state"] == "done"
+
+
+def test_gemini_rewrite_is_rejected(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(polish, "ask_gemini", lambda k, m, t: "A short summary of the chapter about brands.")
+    j = _pdf_book("polish-2")
+    while not client.post(f"/api/books/{j['id']}/polish").json()["finished"]:
+        pass
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert b["polished"] == {}          # every chunk kept the book's own words, so the player uses the original
+
+
+def test_gemini_rate_limit_and_no_key(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def limited(k, m, t):
+        raise polish.RateLimited(12)
+    monkeypatch.setattr(polish, "ask_gemini", limited)
+    j = _pdf_book("polish-3")
+    assert client.post(f"/api/books/{j['id']}/polish").json() == {"wait": 12, "finished": False}
+    monkeypatch.delenv("GEMINI_API_KEY")
+    r = client.post(f"/api/books/{j['id']}/polish").json()
+    assert r["finished"] and r["off"]
+    assert client.get(f"/api/books/{j['id']}").json()["polish"]["state"] == "off"
+    t = add("polish-txt", "text", [{"label": "1", "text": PROSE * 10}])
+    assert client.post(f"/api/books/{t['id']}/polish").json()["finished"]   # only PDFs are tidied
+
+
+def test_position_keeps_chapter_and_version():
+    j = add("posv", "text", [{"label": "1", "text": PROSE * 10}])
+    client.put(f"/api/books/{j['id']}/position", json={"sentence": 5, "total": 10, "ch": 2, "frac": 0.25, "v": "0,1"})
+    p = client.get(f"/api/books/{j['id']}/position").json()["position"]
+    assert (p["ch"], p["frac"], p["v"]) == (2, 0.25, "0,1")

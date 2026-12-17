@@ -168,8 +168,7 @@ def main():
     env = {**os.environ, "BOOKMASTER_DATA": str(tmp / "data")}
     for k in ("APP_PASSWORD", "VERCEL", "DATABASE_URL"):
         env.pop(k, None)
-    srv = subprocess.Popen([sys.executable, "-m", "uvicorn", "bookmaster.app:app", "--port", str(port), "--log-level", "warning"],
-                           cwd=ROOT, env=env)
+    srv = subprocess.Popen([sys.executable, str(HERE / "serve_fake_gemini.py"), str(port)], cwd=ROOT, env={**env, "PYTHONPATH": str(ROOT)})
     base = f"http://127.0.0.1:{port}"
     ok = True
 
@@ -266,6 +265,8 @@ def main():
             page.click("#play")
             page.wait_for_timeout(700)
             page.screenshot(path=str(SHOTS / "reader-pdf.png"))
+            pdf_id = page.evaluate("player.book.id")
+            pdf_chap = page.text_content("#chap")
 
             # ---- Microsoft voice, with a stand-in for the voice service
             made = []
@@ -475,6 +476,22 @@ def main():
             pp.screenshot(path=str(SHOTS / "reader-phone.png"))
             box = pp.evaluate("[document.querySelector('#now').scrollWidth, innerWidth]")
             check(box[0] <= box[1], "text fits the phone width")
+
+            # ---- Gemini tidy-up of the PDF (stand-in Gemini on the test server)
+            pg = ctx.new_page()
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.goto(base + "/#/")
+            pg.wait_for_selector(".books li")
+            pg.wait_for_function(f"fetch('/api/books/{pdf_id}').then(r => r.json()).then(b => b.polish.state === 'done')", timeout=90000, polling=1000)
+            check(True, "the PDF is tidied in the background from the library")
+            pg.goto(base + f"/#/read/{pdf_id}")
+            pg.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            n_tidied = pg.evaluate("player.sents.filter(s => s.t === 'Tidied').length")
+            check(n_tidied >= 1 and pg.text_content("#chap") == pdf_chap,
+                  f"reopened book uses the tidied text and keeps the chapter ({n_tidied} tidied headings, {pg.text_content('#chap')!r})")
+            pg.click("#toc")
+            check("Text tidied by Gemini" in pg.text_content("#panel .sub"), "contents says the text was tidied")
+            pg.close()
 
             check(not errors, f"no page errors {errors}")
             br.close()

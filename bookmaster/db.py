@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, sentence INTEGER NOT NULL, text TEXT NOT NULL,
   chapter TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created DOUBLE PRECISION NOT NULL
 );
+CREATE TABLE IF NOT EXISTS passages (
+  book_id INTEGER NOT NULL, ord INTEGER NOT NULL, part INTEGER NOT NULL, text TEXT NOT NULL,
+  kept INTEGER NOT NULL DEFAULT 0,          -- 1: Gemini's version was rejected, the book's own text is kept
+  PRIMARY KEY (book_id, ord, part)
+);
 CREATE INDEX IF NOT EXISTS ix_ch_book ON chapters(book_id, ord);
 CREATE INDEX IF NOT EXISTS ix_bm_book ON bookmarks(book_id, sentence);
 """
@@ -213,7 +218,7 @@ def loads(s: str | None, default=None):
 
 
 def delete_book(con, book_id: int) -> None:
-    for table in ("pages", "chapters", "positions", "bookmarks"):
+    for table in ("pages", "chapters", "positions", "bookmarks", "passages"):
         con.execute(f"DELETE FROM {table} WHERE book_id=?", (book_id,))
     con.execute("DELETE FROM books WHERE id=?", (book_id,))
     con.commit()

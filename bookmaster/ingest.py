@@ -237,6 +237,8 @@ def finish(con, book_id: int, outline: list[dict]) -> int:
     starts, method = plan_chapters(texts, labels, entries, kind)
     meta.pop("incomplete", None)
     meta.update(chapter_method=method, words=total)
+    if kind == "pdf":
+        meta["polish"] = "pending"   # Gemini tidies the text next (polish.py), if a key is set
     with db._lock:
         con.execute("DELETE FROM chapters WHERE book_id=?", (book_id,))
         make_chapters(con, book_id, texts, starts)

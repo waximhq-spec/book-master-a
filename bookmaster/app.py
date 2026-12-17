@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, ingest, tts
+from . import db, ingest, polish, tts
 
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="Book Master")
@@ -82,6 +82,12 @@ def get_book(c, book_id: int) -> dict:
     return b
 
 
+def polish_state(b: dict) -> dict:
+    meta = db.loads(b["meta"], {})
+    state = meta.get("polish") or ("pending" if b["source"] == "pdf" else "none")
+    return {"state": state, "done": meta.get("polish_done", 0), "total": meta.get("polish_total", 0)}
+
+
 def position(c, book_id: int) -> dict | None:
     r = c.execute("SELECT sentence, total, updated, info FROM positions WHERE book_id=?", (book_id,)).fetchone()
     if not r:
@@ -97,6 +103,7 @@ def books():
         pos = {r["book_id"]: dict(r) for r in c.execute("SELECT book_id, sentence, total, updated, info FROM positions")}
         out = []
         for b in c.execute("SELECT id, title, author, source, meta, added FROM books WHERE full_text=1 ORDER BY added DESC"):
+            b = dict(b)
             meta = db.loads(b["meta"], {})
             if meta.get("incomplete"):
                 continue
@@ -105,7 +112,8 @@ def books():
             out.append({"id": b["id"], "title": b["title"], "author": b["author"], "kind": b["source"],
                         "words": meta.get("words"), "listened": p["updated"] if p else None,
                         "chapter": info.get("chapter", ""), "left": info.get("left"),
-                        "progress": round(p["sentence"] / p["total"], 4) if p and p["total"] else 0})
+                        "progress": round(p["sentence"] / p["total"], 4) if p and p["total"] else 0,
+                        "polish": polish_state(b)})
         return out
 
 
@@ -115,18 +123,23 @@ def book(book_id: int):
     with conn() as c:
         b = get_book(c, book_id)
         pages = [r["text"] for r in c.execute("SELECT text FROM pages WHERE book_id=? ORDER BY idx", (book_id,))]
-        chapters = [{"title": r["title"], "first": r["first_idx"],
+        chapters = [{"title": r["title"], "first": r["first_idx"], "ord": r["ord"],
                      "matter": r["status"] in ("matter", "skipped")}
-                    for r in c.execute("SELECT title, first_idx, status FROM chapters WHERE book_id=? ORDER BY ord",
+                    for r in c.execute("SELECT title, first_idx, status, ord FROM chapters WHERE book_id=? ORDER BY ord",
                                        (book_id,))]
         return {"id": b["id"], "title": b["title"], "author": b["author"], "kind": b["source"],
-                "pages": pages, "chapters": chapters, "position": position(c, book_id)}
+                "pages": pages, "chapters": chapters, "position": position(c, book_id),
+                "polished": polish.polished(c, book_id) if b["source"] == "pdf" else {},
+                "polish": polish_state(b)}
 
 
 class PositionReq(BaseModel):
     sentence: int = Field(ge=0)
     total: int = Field(ge=0)
     chapter: str = Field("", max_length=200)   # shown under "Continue listening"
+    ch: int | None = Field(None, ge=0)         # chapter number and how far into it (0..1): keeps the place
+    frac: float | None = Field(None, ge=0, le=1)  # when the text is tidied later and sentences shift
+    v: str = Field("", max_length=400)         # which version of the text the sentence number refers to
     left: float | None = Field(None, ge=0)     # seconds of narration left, at normal speed
     session: str = Field("", max_length=40)    # which open tab/device saved it
 
@@ -140,7 +153,7 @@ def get_position(book_id: int):
 
 @app.put("/api/books/{book_id}/position")
 def save_position(book_id: int, req: PositionReq):
-    info = json.dumps({"chapter": req.chapter, "left": req.left, "session": req.session})
+    info = json.dumps({"chapter": req.chapter, "left": req.left, "session": req.session, "ch": req.ch, "frac": req.frac, "v": req.v})
     with conn() as c:
         get_book(c, book_id)
         now = db.now()
@@ -228,6 +241,19 @@ def delete(book_id: int):
         get_book(c, book_id)
         db.delete_book(c, book_id)
         return {"ok": True}
+
+
+@app.post("/api/books/{book_id}/polish")
+def polish_step(book_id: int):
+    """Tidy the next chunk of a PDF book with Gemini. The browser calls this until 'finished'."""
+    with conn() as c:
+        b = get_book(c, book_id)
+        if b["source"] != "pdf":
+            return {"done": 0, "total": 0, "finished": True}
+        try:
+            return polish.step(c, book_id)
+        except polish.RateLimited as exc:
+            return {"wait": min(exc.wait, 60), "finished": False}
 
 
 # ---------------------------------------------------------------- narration
