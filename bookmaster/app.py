@@ -56,6 +56,9 @@ async def gate(request: Request, call_next):
     # Cross-origin isolation lets the natural voice use several CPU threads (browsers that support it).
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     response.headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
+    # Pages and scripts are re-checked on every visit, so a new version shows up straight away.
+    if not request.url.path.startswith(("/api/", "/vendor/")):
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 

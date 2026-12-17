@@ -155,6 +155,7 @@ def test_static_player_and_isolation_headers():
     assert r.status_code == 200 and '<div id="app">' in r.text
     assert r.headers["cross-origin-opener-policy"] == "same-origin"
     assert r.headers["cross-origin-embedder-policy"] == "credentialless"
+    assert r.headers["cache-control"] == "no-cache" and client.get("/app.js").headers["cache-control"] == "no-cache"
     for f in ("/app.js", "/style.css", "/tts-worker.js", "/vendor/kokoro.web.js", "/vendor/pdf.min.mjs"):
         assert client.get(f).status_code == 200, f
     # the old study features are gone
