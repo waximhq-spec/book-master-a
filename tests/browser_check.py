@@ -28,8 +28,10 @@ CH1 = ("Chapter One", ["A brand is a person's gut feeling about a product, servi
                        "Mr. Smith, the owner, agreed with every word of that idea and wrote it on the wall.",
                        "Differentiation is the most powerful strategy in branding; when everybody zigs, you should zag, "
                        "because a brand that looks like every other brand in its category gives customers no reason "
-                       "to remember it, to talk about it, or to choose it over the cheaper option on the shelf next to it."])
-CH2 = ("Chapter Two", ["Collaboration makes great brands.", "Nobody builds one alone.", "Test everything with real people."])
+                       "to remember it, to talk about it, or to choose it over the cheaper option on the shelf next to it.",
+                       "Good brands make a promise. Great brands keep it, every single time. That is the whole job."])
+CH2 = ("Chapter Two", ["Collaboration makes great brands. Nobody builds one alone. Test everything with real people.",
+                       "Designers, writers and strategists each see a different part of the problem. Put them in one room early."])
 
 
 def xhtml(title, paras):
@@ -107,13 +109,35 @@ def silent_wav(words):
 
 
 def fake_voice(route, made, fail=False):
+    """A paragraph comes back as one clip, 40 ms per word, with each sentence's start time."""
     import json as _json
     body = _json.loads(route.request.post_data)
     if fail:
         return route.fulfill(status=502, content_type="application/json", body='{"detail": "not answering"}')
     made.append(body)
     time.sleep(0.03)
-    route.fulfill(status=200, content_type="audio/wav", body=silent_wav(len(body["text"].split())))
+    counts = [len(t.split()) for t in body["sentences"]]
+    starts = [round(0.04 * sum(counts[:k]), 3) for k in range(len(counts))]
+    route.fulfill(status=200, content_type="audio/wav", body=silent_wav(sum(counts)),
+                  headers={"X-Starts": ",".join(map(str, starts)), "Access-Control-Expose-Headers": "X-Starts"})
+
+
+# record, whenever the screen changes during playback, how far the clip is from that sentence's start
+WATCH_SYNC = """
+window.__sync = [];
+(function hook() {
+  if (typeof player === 'undefined' || !player || !player.show) return setTimeout(hook, 50);
+  const show = player.show.bind(player);
+  player.show = (i, a) => {
+    const ms = player.ms, g = player.gOf[i];
+    if (player.playing && ms && ms.group === g && !ms.audio.paused) {
+      const c = ms.cache.get(g);
+      window.__sync.push([i, +(ms.audio.currentTime - c.starts[i - player.groups[g].a]).toFixed(3)]);
+    }
+    show(i, a);
+  };
+})();
+"""
 
 
 # record what the screen shows whenever a clip starts playing
@@ -192,9 +216,10 @@ def main():
             check(any(s.startswith("Mr. Smith, the owner") for s in said), "'Mr.' does not end a sentence")
             long_parts = [s for s in said if "zag" in s or "shelf" in s]
             check(len(long_parts) >= 2 and all(len(s) <= 200 for s in long_parts), f"a very long sentence is split for the screen ({[len(s) for s in long_parts]})")
+            page.wait_for_function("document.querySelector('#status').textContent === 'The end.'", timeout=30000)
+            said = [s["said"] for s in page.evaluate("window.__spoken")]
             check(not any(s.endswith("here1.") or "1." == s for s in said) and any(s == "Footnote here." for s in said), "footnote marker not read")
             check(any(s == "Chapter Two" for s in said), "narration continues into the next chapter")
-            page.wait_for_function("document.querySelector('#status').textContent === 'The end.'", timeout=15000)
             check(page.get_attribute("#play", "aria-label") == "Play", "stops at the end of the book")
 
             # ---- seek, speed, saved position
@@ -253,15 +278,19 @@ def main():
             p2.wait_for_selector(".books li a")
             p2.click("text=Zag Test EPUB3")
             p2.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
-            check(p2.text_content("#voice") == "Ava", "Microsoft voice is the default everywhere (Ava)")
+            check(p2.text_content("#voice") == "Andrew" and p2.get_attribute("#voice", "title") == "Storyteller voice",
+                  "a storyteller voice is the default everywhere (Andrew)")
+            p2.evaluate(WATCH_SYNC)
             p2.evaluate("player.seek(0, false)")   # the short sample book would otherwise end mid-test
             p2.click("#play")
-            p2.wait_for_function("window.__played.length >= 6", timeout=20000)
+            p2.wait_for_function("window.__sync.length >= 4", timeout=30000)
+            sync = p2.evaluate("window.__sync")
+            groups = [m["sentences"] for m in made]
+            check(any(len(g) > 1 for g in groups), f"whole paragraphs are narrated in one go ({[len(g) for g in groups]})")
+            check(all(abs(d) <= 0.12 for _, d in sync), f"text changes when each sentence starts inside the clip (offsets {[d for _, d in sync]})")
             played = p2.evaluate("window.__played")
-            texts = [m["text"] for m in made]
-            check(played == texts[: len(played)], "Microsoft voice: each clip starts with its own sentence on screen")
-            check(len(texts) > len(played), "next sentences are fetched ahead")
-            check(all(m["voice"] == "en-US-AvaNeural" for m in made), "requests use the chosen voice")
+            check(len(groups) > len(played), "next paragraphs are fetched ahead")
+            check(all(m["voice"] == "en-US-AndrewMultilingualNeural" for m in made), "requests use the chosen voice")
             p2.click("#play")
             t = p2.text_content("#now")
             p2.wait_for_timeout(400)
@@ -276,7 +305,7 @@ def main():
             n_before = len(made)
             p2.click("[data-v=en-GB-RyanNeural]")
             check(p2.text_content("#voice") == "Ryan", "voice switch")
-            p2.wait_for_function(f"window.__played.length >= {len(played) + 2}", timeout=10000)
+            p2.wait_for_function(f"window.__played.length >= {len(played) + 1}", timeout=10000)
             check(all(m["voice"] == "en-GB-RyanNeural" for m in made[n_before:]), "new voice used straight away")
             p2.click("#play")
 
@@ -372,7 +401,7 @@ def main():
             # interruption (a call): the system pauses the audio, the player follows, play resumes
             p4.evaluate("player.seek(1, false)")
             p4.click("#play")
-            p4.wait_for_function("player.ms && player.ms.loadedFor >= 1 && !player.ms.audio.paused", timeout=10000)
+            p4.wait_for_function("player.ms && player.ms.group >= 0 && !player.ms.audio.paused && !player.ms.audio.src.startsWith('data:')", timeout=10000)
             p4.evaluate("player.ms.audio.pause()")
             check(p4.get_attribute("#play", "aria-label") == "Play", "an outside pause (phone call) is reflected")
             p4.click("#play")
@@ -437,7 +466,7 @@ def main():
             pp.screenshot(path=str(SHOTS / "library-phone.png"))
             pp.click("text=Zag Test EPUB3")
             pp.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
-            check(pp.text_content("#voice") == "Ava", "phones also start with the Microsoft voice")
+            check(pp.text_content("#voice") == "Andrew", "phones also start with the storyteller voice")
             pp.keyboard.press("ArrowRight")
             pp.keyboard.press("ArrowRight")
             pp.keyboard.press("ArrowRight")

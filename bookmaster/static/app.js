@@ -364,25 +364,39 @@ function buildSentences(book) {
   let chapters = (book.chapters || []).filter((c) => c.first < book.pages.length);
   if (!chapters.length || chapters[0].first > 0) chapters = [{ title: book.title, first: 0, matter: !!chapters.length }, ...chapters];
   const sents = [], starts = [];
+  let para = 0;   // paragraph number: a storyteller reads a paragraph in one breath
   chapters.forEach((ch, k) => {
     starts.push(sents.length);
     const end = k + 1 < chapters.length ? chapters[k + 1].first : book.pages.length;
     for (let p = ch.first; p < end; p++) {
       // PDF text has no real paragraph gaps (older uploads have a blank line after every line)
       const text = book.kind === "pdf" ? (book.pages[p] || "").replace(/\n\s*\n/g, "\n") : book.pages[p] || "";
-      for (const b of blocks(text)) for (const s of sentencesOf(tidy(b))) if (/\w/.test(s)) sents.push({ t: s, c: k });
+      for (const b of blocks(text)) { para++; for (const s of sentencesOf(tidy(b))) if (/\w/.test(s)) sents.push({ t: s, c: k, p: para }); }
     }
   });
-  return { sents, chapters, starts };
+  // passages spoken in one request: a paragraph, or a part of a long one (never across chapters)
+  const groups = [], gOf = new Int32Array(sents.length);
+  for (let i = 0; i < sents.length; i++) {
+    const g = groups[groups.length - 1], prev = sents[i - 1];
+    if (!g || prev.p !== sents[i].p || prev.c !== sents[i].c || g.chars + sents[i].t.length > 650 || i - g.a >= 12) groups.push({ a: i, b: i + 1, chars: sents[i].t.length });
+    else { g.b = i + 1; g.chars += sents[i].t.length + 1; }
+    gOf[i] = groups.length - 1;
+  }
+  return { sents, chapters, starts, groups, gOf };
 }
 
 // ================================================================== voices
-// Microsoft Edge "Read aloud" voices, fetched one sentence at a time through /api/tts (same list as tts.py).
-const VOICES = [["en-US-AvaNeural", "Ava", "US"], ["en-US-AndrewNeural", "Andrew", "US"], ["en-US-EmmaNeural", "Emma", "US"],
-  ["en-US-BrianNeural", "Brian", "US"], ["en-GB-SoniaNeural", "Sonia", "UK"], ["en-GB-RyanNeural", "Ryan", "UK"],
-  ["en-IN-NeerjaNeural", "Neerja", "India"], ["en-IN-PrabhatNeural", "Prabhat", "India"]];
+// Microsoft Edge "Read aloud" voices (same list as tts.py). Storytellers read a little slower and warmer.
+const VOICES = [
+  ["en-US-AndrewMultilingualNeural", "Andrew", "US", true], ["en-US-AvaMultilingualNeural", "Ava", "US", true],
+  ["en-US-BrianMultilingualNeural", "Brian", "US", true], ["en-US-EmmaMultilingualNeural", "Emma", "US", true],
+  ["en-US-ChristopherNeural", "Christopher", "US", true], ["en-GB-ThomasNeural", "Thomas", "UK", true], ["en-GB-LibbyNeural", "Libby", "UK", true],
+  ["en-US-AvaNeural", "Ava", "US", false], ["en-US-AndrewNeural", "Andrew", "US", false], ["en-US-EmmaNeural", "Emma", "US", false],
+  ["en-US-BrianNeural", "Brian", "US", false], ["en-GB-SoniaNeural", "Sonia", "UK", false], ["en-GB-RyanNeural", "Ryan", "UK", false],
+  ["en-IN-NeerjaNeural", "Neerja", "India", false], ["en-IN-PrabhatNeural", "Prabhat", "India", false]];
 const DEFAULT_VOICE = VOICES[0][0];
 const validVoice = (v) => (VOICES.some((x) => x[0] === v) ? v : DEFAULT_VOICE);
+const isStory = (v) => !!VOICES.find((x) => x[0] === v)?.[3];
 const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 const words = (s) => s.split(/\s+/).length;
 const cancelled = () => Object.assign(new Error("stopped"), { cancelled: true });
@@ -428,59 +442,96 @@ class SystemEngine {
   stop() { clearInterval(this.watch); this.t0 = 0; if (this.available) speechSynthesis.cancel(); }
 }
 
-// Microsoft voices: the server fetches each sentence's audio. Every sentence is its own short clip, so
-// the text on screen changes exactly when the voice moves on. The next few sentences are fetched ahead.
+// Microsoft voices: the server fetches a whole paragraph as one clip, so the voice flows like a narrator,
+// together with the time each of its sentences starts. The text on screen changes at those times.
+// The next paragraphs are fetched while one is playing.
 class MicrosoftEngine {
-  constructor(voice, hooks) {
-    this.voice = voice; this.hooks = hooks; this.cache = new Map(); this.loadedFor = -1;
+  constructor(voice, hooks, book) {
+    this.voice = voice; this.hooks = hooks; this.book = book; this.cache = new Map(); this.group = -1;
     const a = (this.audio = new Audio());
     a.preservesPitch = true;
-    a.onloadedmetadata = () => { if (this.loadedFor >= 0 && isFinite(a.duration)) this.hooks.measured(this.loadedFor, a.duration, "ms"); };
+    a.onloadedmetadata = () => this.measureGroup();
     // paused by something else (a phone call, headphones unplugged, the system): the player should know
-    a.onpause = () => { if (!this.selfPause && !a.ended && this.loadedFor >= 0) this.hooks.interrupted(); };
+    a.onpause = () => { if (!this.selfPause && !a.ended && this.group >= 0) this.hooks.interrupted(); };
   }
   get canPause() { return true; }
-  position(i) { return this.loadedFor === i ? this.audio.currentTime || 0 : 0; }
-  request(i, sents) {
-    if (i >= sents.length || this.cache.has(i)) return;
-    const ctl = new AbortController(), c = { ctl };
+  local(i) { const g = this.book.gOf[i]; return { g, k: i - this.book.groups[g].a }; }
+  position(i) {
+    const { g, k } = this.local(i), c = this.cache.get(g);
+    return g === this.group && c?.starts ? Math.max(0, (this.audio.currentTime || 0) - (c.starts[k] || 0)) : 0;
+  }
+  seekWithin(i, t) {   // move inside the loaded paragraph without reloading it
+    const { g, k } = this.local(i), c = this.cache.get(g);
+    if (g !== this.group || !c?.starts || this.audio.src !== c.url) return false;
+    this.audio.currentTime = c.starts[k] + t;
+    return true;
+  }
+  measureGroup() {   // real length of every sentence in the paragraph, for an accurate time left
+    const g = this.group, c = this.cache.get(g), d = this.audio.duration;
+    if (!c?.starts || !isFinite(d)) return;
+    const { a } = this.book.groups[g];
+    c.starts.forEach((st, k) => this.hooks.measured(a + k, (k + 1 < c.starts.length ? c.starts[k + 1] : d) - st, "ms"));
+  }
+  request(g) {
+    const groups = this.book.groups;
+    if (g >= groups.length || this.cache.has(g)) return;
+    const { a, b } = groups[g], ctl = new AbortController(), c = { ctl };
     c.p = fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, signal: ctl.signal,
-      body: JSON.stringify({ text: sents[i].t.slice(0, 1000), voice: this.voice }) })
+      body: JSON.stringify({ sentences: this.book.sents.slice(a, b).map((s) => s.t), voice: this.voice }) })
       .then(async (r) => {
         if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.detail || `Voice error ${r.status}`); }
+        const starts = (r.headers.get("X-Starts") || "0").split(",").map(Number);
+        c.starts = Array.from({ length: b - a }, (_, k) => (isFinite(starts[k]) ? starts[k] : starts[starts.length - 1] || 0));
         return (c.url = URL.createObjectURL(await r.blob()));
       });
-    c.p.catch(() => { if (this.cache.get(i) === c) this.cache.delete(i); });   // a failed clip can be asked for again
-    this.cache.set(i, c);
+    c.p.catch(() => { if (this.cache.get(g) === c) this.cache.delete(g); });   // a failed clip can be asked for again
+    this.cache.set(g, c);
   }
-  async clip(i, sents) {
-    for (let k = i; k < i + 4; k++) this.request(k, sents);
-    for (let attempt = 0; ; attempt++) {   // up to three tries for one sentence before giving up
-      try { return await this.cache.get(i).p; }
+  async clip(g) {
+    for (let k = g; k < g + 3; k++) this.request(k);
+    for (let attempt = 0; ; attempt++) {   // up to three tries for one paragraph before giving up
+      try { await this.cache.get(g).p; return this.cache.get(g); }
       catch (e) {
         if (e.name === "AbortError" || e.cancelled) throw cancelled();
         if (attempt >= 2) throw e;
         await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-        this.cache.delete(i); this.request(i, sents);
+        this.cache.delete(g); this.request(g);
       }
     }
   }
   async speak(i, sents, rate, startAt = 0) {
-    for (const [k, c] of this.cache) if ((k < i - 1 || k > i + 8) && c.url) { URL.revokeObjectURL(c.url); this.cache.delete(k); }
+    const { g, k } = this.local(i), n = this.book.groups[g].b - this.book.groups[g].a;
+    for (const [x, c] of this.cache) if ((x < g - 1 || x > g + 4) && c.url) { URL.revokeObjectURL(c.url); this.cache.delete(x); }
     const slow = setTimeout(() => this.hooks.status("Preparing the voice…"), 700);
-    let url;
-    try { url = await this.clip(i, sents); } finally { clearTimeout(slow); }
+    let c;
+    const token = (this.token = Symbol());
+    try { c = await this.clip(g); } finally { clearTimeout(slow); }
+    if (token !== this.token) throw cancelled();
     this.hooks.status("");
-    const a = this.audio, token = (this.token = Symbol());
-    this.selfPause = true;
-    a.src = url; a.playbackRate = rate; this.loadedFor = i;
-    if (startAt > 0) a.currentTime = startAt;
+    const a = this.audio, st = c.starts[k] || 0, end = k + 1 < n ? c.starts[k + 1] : Infinity;
+    const same = this.group === g && a.src === c.url;
+    if (!same && this.endedNaturally && isStory(this.voice)) {   // a narrator's breath between paragraphs
+      await new Promise((r) => setTimeout(r, 280 / rate));
+      if (token !== this.token) throw cancelled();
+    }
+    this.endedNaturally = false;
+    if (!same) { this.selfPause = true; this.group = g; a.src = c.url; }
+    if (!same || startAt > 0 || Math.abs((a.currentTime || 0) - st) > 0.6 || a.ended) {
+      const to = st + startAt;
+      if (a.readyState >= 1) a.currentTime = to; else a.addEventListener("loadedmetadata", () => { a.currentTime = to; }, { once: true });
+    }
+    a.playbackRate = rate;
     await new Promise((resolve, reject) => {
-      this.cancel = () => reject(cancelled());
-      a.onended = () => resolve();
-      a.onerror = () => reject(new Error("This clip could not be played."));
+      let iv = 0;
+      const done = () => { clearInterval(iv); a.ontimeupdate = null; this.cancel = null; };
+      this.cancel = () => { done(); reject(cancelled()); };
+      const check = () => { if (end !== Infinity && a.readyState >= 1 && a.currentTime >= end - 0.03) { done(); resolve(); } };
+      iv = setInterval(check, 40);
+      a.ontimeupdate = check;
+      a.onended = () => { this.endedNaturally = true; done(); resolve(); };
+      a.onerror = () => { done(); reject(new Error("This clip could not be played.")); };
       this.selfPause = false;
-      a.play().catch(reject);
+      if (a.paused) a.play().catch((e) => { done(); reject(e); });
     });
     if (token !== this.token) throw cancelled();
   }
@@ -491,9 +542,9 @@ class MicrosoftEngine {
     this.token = null; this.selfPause = true; this.audio.pause(); this.cancel?.(); this.cancel = null;
     for (const [k, c] of this.cache) if (!c.url) { c.ctl.abort(); this.cache.delete(k); }
   }
-  setVoice(v) { this.voice = v; this.stop(); this.clear(); this.loadedFor = -1; }
+  setVoice(v) { this.voice = v; this.stop(); this.clear(); this.group = -1; }
   clear() { for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); this.cache.clear(); }
-  unlock() { this.selfPause = true; this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
+  unlock() { if (this.audio.src && !this.audio.src.startsWith("data:")) return; this.selfPause = true; this.group = -1; this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
   destroy() { this.stop(); this.clear(); }
 }
 
@@ -547,9 +598,9 @@ class Player {
     for (let k = this.n - 1; k >= 0; k--) this.after[k] = this.after[k + 1] + this.wc[k];
     this.ends = this.starts.map((s, k) => (k + 1 < this.starts.length ? this.starts[k + 1] : this.n));
     // listening preferences: this book's own, else the last ones used
-    const prefs = store.get(`prefs:${book.id}`, {});
+    const prefs = store.get(`prefs2:${book.id}`, {});
     this.rate = SPEEDS.includes(prefs.rate) ? prefs.rate : store.get("rate", 1);
-    this.voice = validVoice(prefs.voice || store.get("mvoice", DEFAULT_VOICE));
+    this.voice = validVoice(prefs.voice || store.get("voice2", DEFAULT_VOICE));
     this.engineName = (prefs.engine || store.get("engine", "microsoft")) === "system" ? "system" : "microsoft";
     // measured narration length: seconds per sentence at normal speed, and seconds per word as the estimate
     this.dur = new Map();
@@ -621,7 +672,7 @@ class Player {
     this.labelVoice();
     if (!this.n) this.el.now.textContent = "This book has no readable text.";
   }
-  labelVoice() { this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === this.voice)[1] : "Device"; }
+  labelVoice() { this.el.voice.textContent = this.engineName === "microsoft" ? VOICES.find((x) => x[0] === this.voice)[1] : "Device"; this.el.voice.title = this.engineName === "microsoft" && isStory(this.voice) ? "Storyteller voice" : ""; }
   status(t) { if (this.el) this.el.status.textContent = t || ""; }
   flash(t) { this.status(t); clearTimeout(this.flashT); this.flashT = setTimeout(() => { if (this.el.status.textContent === t) this.status(""); }, 2200); }
   show(i, animate = true) {
@@ -656,7 +707,7 @@ class Player {
   // ---------------------------------------------------------------- engines
   engine() {
     const hooks = { status: (t) => this.status(t), measured: (i, s, k) => this.measured(i, s, k), interrupted: () => this.interrupted() };
-    if (this.engineName === "microsoft") return (this.ms ||= new MicrosoftEngine(this.voice, hooks));
+    if (this.engineName === "microsoft") return (this.ms ||= new MicrosoftEngine(this.voice, hooks, { sents: this.sents, groups: this.groups, gOf: this.gOf }));
     return (this.system ||= new SystemEngine(hooks));
   }
   wait(ms, run) { return new Promise((r) => { const t = setTimeout(r, ms); this.waitCancel = () => { clearTimeout(t); r(); }; }).then(() => run === this.run); }
@@ -738,7 +789,7 @@ class Player {
     if (t < 0) t = 0;
     while (i < this.n - 1 && t >= this.est(i)) { t -= this.est(i); i++; }
     const eng = this.engine();
-    if (i === this.i && eng === this.ms && eng.loadedFor === i && (this.playing || this.paused)) { eng.audio.currentTime = t; this.meta(); return; }
+    if (i === this.i && eng === this.ms && (this.playing || this.paused) && eng.seekWithin(i, t)) { this.meta(); return; }
     this.seek(i, this.playing, eng === this.ms ? t : 0);
   }
   chapter(dir) {
@@ -746,7 +797,7 @@ class Player {
     const target = dir < 0 && this.i > this.starts[c] + 1 ? c : c + dir;
     if (target >= 0 && target < this.starts.length) this.seek(this.starts[target]);
   }
-  remember() { store.set(`prefs:${this.book.id}`, { rate: this.rate, voice: this.voice, engine: this.engineName }); }
+  remember() { store.set(`prefs2:${this.book.id}`, { rate: this.rate, voice: this.voice, engine: this.engineName }); }
   speed() {
     this.rate = SPEEDS[(SPEEDS.indexOf(this.rate) + 1) % SPEEDS.length] || 1;
     store.set("rate", this.rate); this.remember();
@@ -762,7 +813,9 @@ class Player {
     m.dataset.kind = kind;
     if (kind === "voice") {
       const size = store.get("tsize", "m");
-      m.innerHTML = `<p class="mh">Microsoft voices</p>${VOICES.map(([id, name, accent]) => `<button data-v="${id}" class="${this.engineName === "microsoft" && this.voice === id ? "on" : ""}">${name} <span>${accent}</span></button>`).join("")}
+      const row = ([id, name, accent]) => `<button data-v="${id}" class="${this.engineName === "microsoft" && this.voice === id ? "on" : ""}">${name} <span>${accent}</span></button>`;
+      m.innerHTML = `<p class="mh">Storytellers</p>${VOICES.filter((x) => x[3]).map(row).join("")}
+        <p class="mh">Clear voices</p>${VOICES.filter((x) => !x[3]).map(row).join("")}
         <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>
         <p class="mh">Text size</p><div class="sizes">${SIZES.map(([k, l]) => `<button data-size="${k}" class="${size === k ? "on" : ""}">${l}</button>`).join("")}</div>`;
     } else {
@@ -778,7 +831,7 @@ class Player {
     const was = this.playing;
     this.run++; this.paused = null; this.waitCancel?.(); this.ms?.stop(); this.system?.stop();
     if (v === "system") this.engineName = "system";
-    else { this.engineName = "microsoft"; this.voice = v; store.set("mvoice", v); this.engine().setVoice(v); }
+    else { this.engineName = "microsoft"; this.voice = v; store.set("voice2", v); this.engine().setVoice(v); }
     store.set("engine", this.engineName); this.remember();
     this.dur.clear(); this.spw = store.get(`spw:${this.engineName}`, 0.38);   // a new voice has its own pace
     this.labelVoice(); this.status(""); this.meta();

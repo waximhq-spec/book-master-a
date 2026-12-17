@@ -176,30 +176,69 @@ def test_hosted_without_password_stays_closed(monkeypatch):
     assert r.status_code == 503 and "APP_PASSWORD" in r.json()["detail"]
 
 
-def test_tts_returns_audio(monkeypatch):
+def test_tts_returns_audio_and_sentence_times(monkeypatch):
     calls = []
 
-    async def fake(text, voice):
-        calls.append((text, voice))
-        return b"ID3fake-mp3"
+    async def fake(sentences, voice):
+        calls.append((sentences, voice))
+        return b"ID3fake-mp3", [0.0, 2.5][: len(sentences)]
     monkeypatch.setattr(tts, "synthesize", fake)
-    r = client.post("/api/tts", json={"text": "It is what they say it is.", "voice": "en-GB-SoniaNeural"})
+    r = client.post("/api/tts", json={"sentences": ["It is not what you say it is.", "It is what they say it is."],
+                                      "voice": "en-GB-ThomasNeural"})
     assert r.status_code == 200 and r.content == b"ID3fake-mp3"
-    assert r.headers["content-type"] == "audio/mpeg" and "private" in r.headers["cache-control"]
-    assert calls == [("It is what they say it is.", "en-GB-SoniaNeural")]
-    assert client.post("/api/tts", json={"text": "Hi."}).status_code == 200          # default voice
-    assert calls[-1][1] == tts.DEFAULT_VOICE
-    assert client.post("/api/tts", json={"text": "Hi.", "voice": "evil"}).status_code == 400
-    assert client.post("/api/tts", json={"text": "x" * 1001}).status_code == 422
-    assert client.post("/api/tts", json={"text": ""}).status_code == 422
+    assert r.headers["content-type"] == "audio/mpeg" and r.headers["x-starts"] == "0.0,2.5"
+    assert calls[0] == (["It is not what you say it is.", "It is what they say it is."], "en-GB-ThomasNeural")
+    assert client.post("/api/tts", json={"sentences": ["Hi."]}).status_code == 200          # default voice
+    assert calls[-1][1] == tts.DEFAULT_VOICE and tts.VOICES[tts.DEFAULT_VOICE]["story"]
+    assert client.post("/api/tts", json={"sentences": ["Hi."], "voice": "evil"}).status_code == 400
+    assert client.post("/api/tts", json={"sentences": ["x" * 2600]}).status_code == 422
+    assert client.post("/api/tts", json={"sentences": ["  "]}).status_code == 422
+    assert client.post("/api/tts", json={"sentences": []}).status_code == 422
 
 
 def test_tts_failure_is_reported(monkeypatch):
-    async def down(text, voice):
+    async def down(sentences, voice):
         raise tts.TTSError("The Microsoft voice is not answering right now (ClientConnectorError).")
     monkeypatch.setattr(tts, "synthesize", down)
-    r = client.post("/api/tts", json={"text": "Hello."})
+    r = client.post("/api/tts", json={"sentences": ["Hello."]})
     assert r.status_code == 502 and "not answering" in r.json()["detail"]
+
+
+def test_sentence_starts_from_word_times():
+    sents = ["A brand is a gut feeling.", "It is not what you say it is.", "It's what they say, 100%."]
+    words = [("A", 0.1), ("brand", 0.3), ("is", 0.6), ("a", 0.7), ("gut", 0.8), ("feeling", 1.0),
+             ("It", 2.0), ("is", 2.2), ("not", 2.3), ("what", 2.5), ("you", 2.6), ("say", 2.8), ("it", 3.0), ("is", 3.1),
+             ("It's", 4.0), ("what", 4.3), ("they", 4.5), ("say", 4.7), ("one hundred percent", 5.0)]
+    assert tts.sentence_starts(sents, words) == [0.0, 2.0, 4.0]
+    # a sentence whose words weren't matched gets a time in proportion, never out of order
+    st = tts.sentence_starts(["One.", "1999", "Three."], [("One", 0.1), ("nineteen ninety nine", 1.0), ("Three", 3.0)])
+    assert st[0] == 0.0 and 0.0 < st[1] < 3.0 and st[2] == 3.0
+
+
+def test_synthesize_reads_word_boundaries(monkeypatch):
+    """With a stand-in for edge-tts: audio is collected and word offsets (100 ns ticks) become seconds."""
+    import sys
+    import types
+
+    class FakeCommunicate:
+        def __init__(self, text, voice, **kw):
+            self.text, self.kw = text, kw
+            FakeCommunicate.last = self
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"ab"}
+            t = 0
+            for w in self.text.replace(".", "").split():
+                yield {"type": "WordBoundary", "offset": t, "duration": 1, "text": w}
+                t += 5_000_000
+            yield {"type": "audio", "data": b"cd"}
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=FakeCommunicate))
+    import asyncio
+    audio, starts = asyncio.run(tts.synthesize(["One two.", "Three four five.", "Six."], "en-GB-ThomasNeural"))
+    assert audio == b"abcd" and starts == [0.0, 1.0, 2.5]
+    assert FakeCommunicate.last.kw["rate"] == "-6%" and FakeCommunicate.last.kw["boundary"] == "WordBoundary"
+    asyncio.run(tts.synthesize(["Plain."], "en-GB-SoniaNeural"))
+    assert FakeCommunicate.last.kw["rate"] == "+0%"
 
 
 def test_voice_lists_match():

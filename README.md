@@ -21,12 +21,13 @@ Black screen. White text. Audio playing. Text following the voice.
 
 | Voice | What it is | Cost |
 |---|---|---|
-| **Microsoft voices** (Ava, Andrew, Emma, Brian, Sonia, Ryan, Neerja, Prabhat) | Microsoft Edge's "Read aloud" neural voices. The server fetches each sentence's audio with the [edge-tts](https://github.com/rany2/edge-tts) library (LGPL-3.0/MIT, used unmodified). | Free, no account or key |
+| **Storytellers** (Andrew, Ava, Brian, Emma, Christopher, Thomas, Libby) | Microsoft's most expressive Edge neural voices, read a little slower and lower, like an audiobook narrator. **Andrew is the default.** | Free, no account or key |
+| **Clear voices** (Ava, Andrew, Emma, Brian, Sonia, Ryan, Neerja, Prabhat) | Even, neutral Edge neural voices at normal pace. | Free |
 | **Device voice** | The voices built into your operating system (Web Speech API). Works offline. | Free |
 
-The Microsoft voices are the default. They are not an official developer service: Microsoft can change or block them at any time. If they stop answering, the device voice takes over automatically and a short note says so.
+The server fetches the audio with the [edge-tts](https://github.com/rany2/edge-tts) library (LGPL-3.0/MIT, used unmodified). These voices are not an official developer service: Microsoft can change or block them at any time. If they stop answering, the device voice takes over automatically and a short note says so.
 
-**How the text stays in sync:** the book is split into sentences (long ones are split at a comma or semicolon so they fit on screen), and every sentence is spoken as its own clip. The screen changes when a clip starts, so text and voice can't drift apart. The next few sentences are fetched while one is playing, so there is no gap between them.
+**How it sounds natural and stays in sync:** each paragraph is spoken in one go, so the intonation flows across sentences the way a narrator reads, with a short breath between paragraphs. Microsoft reports when every word is spoken; from that the server works out when each sentence starts, and the player changes the text on screen at exactly those moments. The next paragraphs are fetched while one is playing, so there is no gap.
 
 ## Run it locally
 

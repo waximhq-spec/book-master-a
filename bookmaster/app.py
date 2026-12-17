@@ -233,20 +233,25 @@ def delete(book_id: int):
 # ---------------------------------------------------------------- narration
 
 class SpeakReq(BaseModel):
-    text: str = Field(min_length=1, max_length=tts.MAX_CHARS)
+    sentences: list[str] = Field(min_length=1, max_length=tts.MAX_SENTENCES)
     voice: str = Field(default=tts.DEFAULT_VOICE, max_length=80)
 
 
 @app.post("/api/tts")
 async def speak(req: SpeakReq):
-    """MP3 audio of one sentence. The browser asks a few sentences ahead and keeps the clips."""
+    """MP3 of a passage (usually one paragraph). The header X-Starts lists, in seconds, when each
+    of its sentences starts, so the player can move the text on screen with the voice."""
     if req.voice not in tts.VOICES:
         raise HTTPException(400, "unknown voice")
+    sentences = [s.strip() for s in req.sentences]
+    if not all(sentences) or sum(len(s) for s in sentences) > tts.MAX_CHARS:
+        raise HTTPException(422, "each sentence needs text, and the passage is limited in length")
     try:
-        audio = await tts.synthesize(req.text, req.voice)
+        audio, starts = await tts.synthesize(sentences, req.voice)
     except tts.TTSError as exc:
         raise HTTPException(502, str(exc)) from exc
-    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=604800"})
+    return Response(audio, media_type="audio/mpeg",
+                    headers={"Cache-Control": "private, max-age=604800", "X-Starts": ",".join(map(str, starts))})
 
 
 @app.get("/api/voices")
