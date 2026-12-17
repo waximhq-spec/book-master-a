@@ -1,0 +1,20 @@
+Reused code and its origin
+==========================
+
+bm25.py      copied unmodified from StudyLoop (https://github.com/hammasbuilds/studyloop,
+             src/studyloop/_vendor/bm25.py), MIT, Copyright (c) 2026 Muhammad Hammas.
+             See STUDYLOOP_LICENSE.
+
+../llm.py    adapted from StudyLoop src/studyloop/llm.py (same licence): providers renamed to
+             BOOKMASTER_* variables, larger output budgets, JSON repair retry, mock provider.
+
+../retention.py  bkt_update() is StudyLoop's src/studyloop/mastery.py BKT forward filter, copied
+             with its prior/learn/slip constants.
+
+Not reused
+----------
+BookBrain (https://github.com/babneek/BookBrain) has no licence file, so none of its code is
+copied. Ideas taken: per-chapter generation, MCQs as JSON with a retry on bad output.
+
+DeepTutor (https://github.com/HKUDS/DeepTutor, Apache-2.0) is a 235 MB multi-agent platform;
+its code was not used, to keep this app single-model and lightweight.
