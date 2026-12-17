@@ -455,3 +455,146 @@ def test_gemini_declining_is_recorded(monkeypatch):
     c = db.connect()
     assert c.execute("SELECT reason FROM passages WHERE book_id=?", (j["id"],)).fetchone()["reason"] == "declined by Gemini (recitation)"
     c.close()
+
+
+# ---------------------------------------------------------------- install files and speed
+
+def test_install_files_open_without_password_but_the_app_is_not(monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "s3cret-pass")
+    for path in ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/apple-touch-icon.png"):
+        assert client.get(path).status_code == 200, path
+    assert client.get("/sw.js").status_code == 401 and client.get("/").status_code == 401
+    good = {"Authorization": "Basic " + base64.b64encode(b"me:s3cret-pass").decode()}
+    sw = client.get("/sw.js", headers=good)
+    assert sw.status_code == 200 and "javascript" in sw.headers["content-type"]
+    assert sw.headers["cache-control"] == "no-cache"   # a new worker is always noticed
+
+
+def test_manifest_makes_an_installable_app():
+    r = client.get("/manifest.webmanifest")
+    assert "json" in r.headers["content-type"]
+    m = r.json()
+    assert m["display"] == "standalone" and m["start_url"] == "/" and m["background_color"] == "#000000"
+    sizes = {(i["sizes"], i["purpose"]) for i in m["icons"]}
+    assert ("192x192", "any") in sizes and ("512x512", "any") in sizes and ("512x512", "maskable") in sizes
+    for i in m["icons"]:
+        png = client.get(i["src"])
+        assert png.status_code == 200 and png.content[:4] == b"\x89PNG"
+    page = client.get("/").text
+    assert 'rel="manifest"' in page and "apple-touch-icon" in page
+
+
+def test_library_list_matches_positions():
+    a = add("lib-a", "text", [{"label": "1", "text": PROSE * 30}])["id"]
+    b = add("lib-b", "text", [{"label": "1", "text": PROSE * 30 + " More."}])["id"]
+    client.put(f"/api/books/{a}/position", json={"sentence": 5, "total": 20, "chapter": "One", "left": 90})
+    rows = {r["id"]: r for r in client.get("/api/books").json()}
+    assert rows[a]["progress"] == 0.25 and rows[a]["chapter"] == "One" and rows[a]["left"] == 90 and rows[a]["listened"]
+    assert rows[b]["progress"] == 0 and rows[b]["listened"] is None and rows[b]["chapter"] == ""
+
+
+class FakeRaw:
+    """Stands in for a psycopg connection so the connection reuse can be tested without a server."""
+    made = 0
+
+    def __init__(self, current=True):
+        FakeRaw.made += 1
+        self.closed = self.broken = False
+        self.rollbacks = 0
+        self.executed = []
+        self.current = current
+        self.dead = False
+
+    def cursor(self):
+        raw = self
+
+        class Cur:
+            def execute(self, sql, params=None):
+                raw.executed.append(sql)
+
+            def fetchone(self):
+                return (len(db.MIGRATIONS), True) if raw.current else (0, False)
+
+        return Cur()
+
+    def execute(self, sql):
+        if self.dead:
+            raise OSError("server closed the connection")
+        self.executed.append(sql)
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def commit(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def fake_postgres(monkeypatch, **kw):
+    import sys
+    import types
+    raws = []
+
+    def connect(url, **kwargs):
+        raw = FakeRaw(**kw)
+        raws.append(raw)
+        return raw
+
+    monkeypatch.setitem(sys.modules, "psycopg", types.SimpleNamespace(connect=connect))
+    monkeypatch.setattr(db, "is_postgres", lambda: True)
+    monkeypatch.setattr(db, "database_url", lambda: "postgresql://fake")
+    monkeypatch.setattr(db, "_ready", True)
+    monkeypatch.setattr(db, "_pool", [])
+    return raws
+
+
+def test_postgres_connection_is_reused(monkeypatch):
+    raws = fake_postgres(monkeypatch)
+    a = db.connect()
+    a.close()
+    b = db.connect()
+    assert b is a and len(raws) == 1          # no second login
+    assert raws[0].rollbacks == 1             # what the first request left open is rolled back
+    b.close()
+
+
+def test_postgres_stale_connection_is_replaced(monkeypatch):
+    raws = fake_postgres(monkeypatch)
+    a = db.connect()
+    a.close()
+    raws[0].closed = True                     # the server hung up while idle
+    b = db.connect()
+    assert b.raw is raws[1] and len(raws) == 2
+    b.close()
+    raws[1].dead = True                       # went quiet for a while, then turned out to be dead
+    b.since -= db.PING_AFTER + 1
+    c = db.connect()
+    assert c.raw is raws[2] and raws[1].closed
+    c.close()
+
+
+def test_postgres_pool_is_capped(monkeypatch):
+    raws = fake_postgres(monkeypatch)
+    held = [db.connect() for _ in range(db.POOL_MAX + 2)]
+    for c in held:
+        c.close()
+    assert len(db._pool) == db.POOL_MAX
+    assert sum(r.closed for r in raws) == 2   # the extras are closed, not leaked
+
+
+def test_postgres_schema_is_checked_once_not_rebuilt(monkeypatch):
+    raws = fake_postgres(monkeypatch)
+    monkeypatch.setattr(db, "_ready", False)
+    db._ensure_schema()
+    ran = [q for r in raws for q in r.executed]
+    assert len(ran) == 1 and "information_schema" in ran[0]   # up to date: one query, no CREATE or ALTER
+    raws[:] = []
+    monkeypatch.setattr(db, "_ready", False)
+    monkeypatch.setattr(db, "_pool", [])
+    import sys
+    sys.modules["psycopg"].connect = lambda url, **kw: (raws.append(FakeRaw(current=False)) or raws[-1])
+    db._ensure_schema()
+    ran = [q for r in raws for q in r.executed]
+    assert any("CREATE TABLE" in q for q in ran) and any("ADD COLUMN IF NOT EXISTS" in q for q in ran)

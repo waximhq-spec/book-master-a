@@ -59,6 +59,12 @@ MIGRATIONS = [("positions", "info", "TEXT NOT NULL DEFAULT '{}'"),
 ID_TABLES = {"books", "chapters", "bookmarks"}
 _lock = threading.RLock()
 _ready = False
+# Postgres connections kept for the next request. Opening one (TCP, TLS, login) costs several round
+# trips to the database, which is most of the time a request takes; a warm instance reuses these.
+POOL_MAX = 4
+PING_AFTER = 10          # seconds idle before a kept connection is tested again
+_pool: list = []
+_pool_lock = threading.Lock()
 
 
 def database_url() -> str:
@@ -125,6 +131,7 @@ class PgConn:
 
     def __init__(self, raw):
         self.raw = raw
+        self.since = time.time()
 
     def execute(self, sql: str, params=()):
         sql = sql.replace("?", "%s")
@@ -151,7 +158,44 @@ class PgConn:
         self.raw.rollback()
 
     def close(self):
-        self.raw.close()
+        """Hand the connection back for the next request instead of closing it."""
+        try:
+            if self.raw.closed or self.raw.broken:
+                raise ConnectionError("connection is gone")
+            self.raw.rollback()          # whatever the request left open must not leak into the next one
+            with _pool_lock:
+                if len(_pool) < POOL_MAX:
+                    self.since = time.time()
+                    _pool.append(self)
+                    return
+        except Exception:  # noqa: BLE001
+            pass
+        self.discard()
+
+    def discard(self):
+        try:
+            self.raw.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _pg_take():
+    """A kept connection that still works, or None."""
+    while True:
+        with _pool_lock:
+            c = _pool.pop() if _pool else None
+        if c is None:
+            return None
+        if c.raw.closed or c.raw.broken:
+            continue
+        if time.time() - c.since > PING_AFTER:   # the instance may have been frozen; the server may have hung up
+            try:
+                c.raw.execute("SELECT 1")
+                c.raw.rollback()
+            except Exception:  # noqa: BLE001
+                c.discard()
+                continue
+        return c
 
 
 def _pg_schema() -> str:
@@ -160,13 +204,29 @@ def _pg_schema() -> str:
 
 def _raw_connect():
     if is_postgres():
+        kept = _pg_take()
+        if kept:
+            return kept
         import psycopg
+        # tcp_user_timeout: a connection that went dead while frozen fails in seconds, not minutes
         return PgConn(psycopg.connect(database_url(), row_factory=_row_factory, prepare_threshold=None,
-                                      connect_timeout=15))
+                                      connect_timeout=15, tcp_user_timeout=5000))
     con = sqlite3.connect(config.db_path(), timeout=30, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     return con
+
+
+def _schema_current(con) -> bool:
+    """True when every table, index and added column is already in the Postgres database."""
+    pairs = ", ".join(f"('{t}','{c}')" for t, c, _ in MIGRATIONS)
+    try:
+        r = con.execute("SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() "
+                        f"AND (table_name, column_name) IN ({pairs})), to_regclass('ix_bm_book') IS NOT NULL").fetchone()
+        return bool(r) and r[0] == len(MIGRATIONS) and bool(r[1])
+    except Exception:  # noqa: BLE001
+        con.rollback()
+        return False
 
 
 def _ensure_schema() -> None:
@@ -176,6 +236,9 @@ def _ensure_schema() -> None:
             return
         con = _raw_connect()
         try:
+            if is_postgres() and _schema_current(con):
+                _ready = True            # the usual cold start: one query instead of a dozen
+                return
             if is_postgres():
                 # one cold start at a time creates the tables
                 con.execute("SELECT pg_advisory_xact_lock(727274)")

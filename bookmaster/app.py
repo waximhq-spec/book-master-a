@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import mimetypes
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,7 +23,10 @@ from pydantic import BaseModel, Field
 
 from . import db, ingest, polish, tts
 
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 STATIC = Path(__file__).parent / "static"
+# What a phone fetches when installing the app, before it can send the password. Nothing private in them.
+OPEN_PATHS = {"/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/apple-touch-icon.png"}
 app = FastAPI(title="Book Master")
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
@@ -42,7 +46,7 @@ async def gate(request: Request, call_next):
     if on_vercel() and not pw:
         return JSONResponse({"detail": "Set the APP_PASSWORD environment variable in Vercel, then redeploy."},
                             status_code=503)
-    if pw:
+    if pw and request.url.path not in OPEN_PATHS:
         ok = False
         header = request.headers.get("authorization", "")
         if header.lower().startswith("basic "):
@@ -100,19 +104,20 @@ def position(c, book_id: int) -> dict | None:
 @app.get("/api/books")
 def books():
     with conn() as c:
-        pos = {r["book_id"]: dict(r) for r in c.execute("SELECT book_id, sentence, total, updated, info FROM positions")}
         out = []
-        for b in c.execute("SELECT id, title, author, source, meta, added FROM books WHERE full_text=1 ORDER BY added DESC"):
-            b = dict(b)
+        for r in c.execute("SELECT b.id, b.title, b.author, b.source, b.meta, p.sentence, p.total, p.updated, p.info "
+                           "FROM books b LEFT JOIN positions p ON p.book_id = b.id "
+                           "WHERE b.full_text=1 ORDER BY b.added DESC"):
+            b = dict(r)
             meta = db.loads(b["meta"], {})
             if meta.get("incomplete"):
                 continue
-            p = pos.get(b["id"])
-            info = db.loads(p["info"], {}) if p else {}
+            has = b["updated"] is not None
+            info = db.loads(b["info"], {}) if has else {}
             out.append({"id": b["id"], "title": b["title"], "author": b["author"], "kind": b["source"],
-                        "words": meta.get("words"), "listened": p["updated"] if p else None,
+                        "words": meta.get("words"), "listened": b["updated"] if has else None,
                         "chapter": info.get("chapter", ""), "left": info.get("left"),
-                        "progress": round(p["sentence"] / p["total"], 4) if p and p["total"] else 0,
+                        "progress": round(b["sentence"] / b["total"], 4) if has and b["total"] else 0,
                         "polish": polish_state(b)})
         return out
 

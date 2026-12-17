@@ -17,6 +17,14 @@ Black screen. White text. Audio playing. Text following the voice.
 - Your place is saved on this device and on the server. When you come back to a tab after listening on another device, it moves to where you stopped there, and a device that was only left open never overwrites newer progress.
 - If something else pauses the audio (a phone call, headphones unplugged), the player shows it as paused and continues from the same point.
 
+## Install on your phone
+
+Open the site in Chrome (Android) or Safari (iPhone), then Add to Home Screen (Chrome: menu, Install app;
+Safari: Share, Add to Home Screen). It opens full screen with its own icon. A copy of the app is kept on the
+phone, so it opens at once and checks for a newer version in the background; the new version is used the
+next time you return to the library, never while a book is playing. The book list is also kept, so the library
+appears immediately. Books and narration still need the internet.
+
 ## Clean narration for PDFs
 
 Text taken out of a PDF has a line break after every printed line, words split across lines and pages, running headers and page numbers. Two things make it read like an audiobook instead of disconnected bits:

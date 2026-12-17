@@ -10,3 +10,10 @@
 4. Press Deploy. Open the site and enter any username and the APP_PASSWORD. No API key is needed: narration runs in your browser.
 
 From then on, every change pushed to GitHub is deployed automatically.
+
+## Speed: keep the app next to the database
+
+`vercel.json` pins the functions to `bom1` (Mumbai) because the Supabase project is in `ap-south-1` (Mumbai).
+Each database query is a round trip, so a server on another continent makes every page feel slow. If your
+database is elsewhere, change `regions` to the nearest Vercel region (for example `iad1` for `us-east-1`,
+`fra1` for `eu-central-1`). The server also keeps its database connections between requests.

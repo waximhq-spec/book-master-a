@@ -26,10 +26,11 @@ async function post(path, json, tries = 3) {
 }
 
 // ================================================================== routing
-let player = null;
+let player = null, updateReady = false, busy = 0;
 function route() {
   if (player) { player.close(); player = null; }
   const m = location.hash.match(/^#\/read\/(\d+)/);
+  if (updateReady && !m && !busy) { location.reload(); return; }   // a newer version was fetched in the background
   if (m) openReader(+m[1]); else library();
 }
 addEventListener("hashchange", route);
@@ -59,6 +60,7 @@ const polishText = (p) => `Tidying the text with Gemini · ${p.total ? Math.floo
 
 // ================================================================== library
 let libraryBooks = [];
+const LIB_KEY = "lib1";   // the last list seen: shown at once, then replaced by the live one
 async function library() {
   document.title = "Book Master";
   document.body.className = "lib-page";
@@ -69,23 +71,36 @@ async function library() {
     <p class="msg" id="msg" role="status" aria-live="polite"></p></main>`;
   $("#file").onchange = (e) => e.target.files[0] && addBook(e.target.files[0]);
   $(".add").onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#file").click(); } };
-  try { libraryBooks = await api("/api/books"); } catch (e) { $("#msg").textContent = e.message; return; }
+  $("#books").onclick = bookAction;
+  const saved = store.get(LIB_KEY, null);
+  if (Array.isArray(saved)) { libraryBooks = saved; paintLibrary(); } else $("#msg").textContent = "Loading…";
+  let live;
+  try { live = await api("/api/books"); }
+  catch (e) { if ($("#msg")) $("#msg").textContent = Array.isArray(saved) ? "Could not refresh. Showing your last list." : e.message; return; }
+  if (!$("#books")) return;   // moved to another page meanwhile
+  libraryBooks = live; store.set(LIB_KEY, live);
+  $("#msg").textContent = "";
+  paintLibrary();
+  for (const b of libraryBooks) if (b.polish?.state === "pending") polishBook(b.id);
+}
+function paintLibrary() {
   if (!$("#books")) return;
-  if (!libraryBooks.length) { $("#books").outerHTML = `<p class="hint">PDF, EPUB or text. Drop a file anywhere, or</p>`; return; }
+  $("#msg").textContent = "";
+  if (!libraryBooks.length) {
+    $("#cont").innerHTML = `<p class="hint">PDF, EPUB or text. Drop a file anywhere, or</p>`;
+    $("#libl").hidden = true; $("#search").hidden = true; $("#books").innerHTML = "";
+    return;
+  }
   // the book listened to most recently, unless it is finished
   const last = libraryBooks.filter((b) => b.listened && b.progress < 0.999).sort((a, b) => b.listened - a.listened)[0];
-  if (last) {
-    $("#cont").innerHTML = `<p class="label">Continue listening</p><a class="cont" href="#/read/${last.id}">
+  $("#cont").innerHTML = last ? `<p class="label">Continue listening</p><a class="cont" href="#/read/${last.id}">
       <span class="t">${esc(last.title)}</span>
       <span class="m">${esc([last.author, last.chapter].filter(Boolean).join(" · "))}</span>
       <span class="bar"><i style="width:${(last.progress * 100).toFixed(1)}%"></i></span>
-      <span class="row2"><span class="m">${Math.floor(last.progress * 100)}%${last.left != null ? ` · ${dur(last.left)} left` : ""}</span><span class="go">Resume →</span></span></a>`;
-  }
+      <span class="row2"><span class="m">${Math.floor(last.progress * 100)}%${last.left != null ? ` · ${dur(last.left)} left` : ""}</span><span class="go">Resume →</span></span></a>` : "";
   $("#libl").hidden = false;
   if (libraryBooks.length >= 6) { $("#search").hidden = false; $("#search").oninput = () => drawBooks(); }
   drawBooks();
-  $("#books").onclick = bookAction;
-  for (const b of libraryBooks) if (b.polish?.state === "pending") polishBook(b.id);
 }
 addEventListener("polish", (e) => {   // keep the library line up to date while Gemini works
   const b = libraryBooks.find((x) => x.id === e.detail.id);
@@ -109,7 +124,10 @@ async function bookAction(e) {
   const d = e.target.closest("[data-del]"), ed = e.target.closest("[data-edit]"), sv = e.target.closest("[data-save]"), cn = e.target.closest("[data-cancel]");
   if (d) {
     if (!confirm("Remove this book from your library?")) return;
-    try { await api(`/api/books/${d.dataset.del}`, { method: "DELETE" }); library(); } catch (err) { $("#msg").textContent = err.message; }
+    try {
+      await api(`/api/books/${d.dataset.del}`, { method: "DELETE" });
+      libraryBooks = libraryBooks.filter((x) => String(x.id) !== d.dataset.del); store.set(LIB_KEY, libraryBooks); paintLibrary();
+    } catch (err) { $("#msg").textContent = err.message; }
   } else if (ed) {
     const b = libraryBooks.find((x) => String(x.id) === ed.dataset.edit), li = ed.closest("li");
     li.innerHTML = `<form class="edit" data-form="${b.id}"><input name="title" value="${esc(b.title)}" aria-label="Title" required maxlength="300">
@@ -122,6 +140,7 @@ async function bookAction(e) {
       try {
         await api(`/api/books/${b.id}`, { method: "PATCH", json: { title: f.title.value.trim() || b.title, author: f.author.value.trim() } });
         Object.assign(b, { title: f.title.value.trim() || b.title, author: f.author.value.trim() });
+        store.set(LIB_KEY, libraryBooks);
       } catch (err) { $("#msg").textContent = err.message; }
       drawBooks();
     };
@@ -137,6 +156,7 @@ const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart
 
 async function addBook(f) {
   const msg = $("#msg"), say = (t) => { if (msg) { msg.textContent = t; msg.className = "msg"; } };
+  busy++;
   try {
     const kind = /\.epub$/i.test(f.name) || f.type === "application/epub+zip" ? "epub"
       : /\.pdf$/i.test(f.name) || f.type === "application/pdf" ? "pdf"
@@ -162,7 +182,7 @@ async function addBook(f) {
     location.hash = `#/read/${start.id}`;
   } catch (e) {
     if (msg) { msg.textContent = e.message || String(e); msg.className = "msg err"; }
-  }
+  } finally { busy--; }
 }
 
 // ---- PDF (pdf.js)
@@ -1114,6 +1134,14 @@ class Player {
     document.removeEventListener("visibilitychange", this.onHide);
     if ("mediaSession" in navigator) for (const a of ["play", "pause", "previoustrack", "nexttrack", "seekbackward", "seekforward"]) { try { navigator.mediaSession.setActionHandler(a, null); } catch { /* */ } }
   }
+}
+
+// ================================================================== installable app
+// The service worker keeps a copy of the app on the phone so it opens at once; a newer version it
+// finds is used the next time you come back to the library, never in the middle of listening.
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => { if (e.data === "update") updateReady = true; });
+  addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => { /* works without it */ }));
 }
 
 route();

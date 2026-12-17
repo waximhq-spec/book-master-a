@@ -157,13 +157,15 @@ def plan_chapters(texts: list[str], labels: list[str], entries, kind: str = "pdf
 
 
 def make_chapters(con, bid: int, texts: list[str], starts) -> None:
+    rows = []
     for k, (ctitle, first) in enumerate(starts):
         last = (starts[k + 1][1] - 1) if k + 1 < len(starts) else len(texts) - 1
         last = max(first, last)
         n = sum(words(texts[i]) for i in range(first, last + 1))
         status = "matter" if (is_matter(ctitle) or n < 60) else "ok"
-        con.execute("INSERT INTO chapters(book_id, ord, title, first_idx, last_idx, n_words, status)"
-                    " VALUES (?,?,?,?,?,?,?)", (bid, k, ctitle, first, last, n, status))
+        rows.append((bid, k, ctitle, first, last, n, status))
+    con.executemany("INSERT INTO chapters(book_id, ord, title, first_idx, last_idx, n_words, status)"
+                    " VALUES (?,?,?,?,?,?,?)", rows)   # one round trip, not one per chapter
 
 
 # ---------------------------------------------------------------- upload, in three steps

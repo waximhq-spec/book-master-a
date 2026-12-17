@@ -1,6 +1,12 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "index.py": { "maxDuration": 300, "includeFiles": "bookmaster/static/**" }
-  }
+    "index.py": {
+      "maxDuration": 300,
+      "includeFiles": "bookmaster/static/**"
+    }
+  },
+  "regions": [
+    "bom1"
+  ]
 }

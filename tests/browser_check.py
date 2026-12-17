@@ -456,6 +456,50 @@ def main():
             p4.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
             check(p4.text_content("#speed") == "1.5×", "speed remembered for this book")
 
+            # ---- speed: the saved library shows at once; installable app; opens without the network
+            ic = br.new_context(viewport={"width": 1280, "height": 800})
+            ic.add_init_script(FAKE_SPEECH)
+            ip = ic.new_page()
+            ip.on("pageerror", lambda e: errors.append(str(e)))
+            ip.goto(base + "/")
+            ip.wait_for_selector(".books li")
+            n_books = ip.locator(".books li").count()
+            ip.evaluate("navigator.serviceWorker.ready.then(() => true)")
+            ip.wait_for_function("navigator.serviceWorker.controller || navigator.serviceWorker.ready.then(() => false)", timeout=10000)
+            ip.reload()
+            ip.wait_for_function("!!navigator.serviceWorker.controller", timeout=10000)
+            check(ip.evaluate("!!navigator.serviceWorker.controller"), "service worker is controlling the page")
+            held = []
+            ic.route("**/api/books", lambda route: held.append(route))   # the live list is slow to come back
+            ip.reload()
+            ip.wait_for_selector(".books li", timeout=1500)
+            check(ip.locator(".books li").count() == n_books, "library appears from the saved list before the server answers")
+            check(len(held) == 1, "and the live list is still fetched meanwhile")
+            held[0].continue_()
+            ic.unroute("**/api/books")
+            ip.wait_for_function("document.querySelector('#msg').textContent === ''")
+            check(ip.locator(".books li").count() == n_books, "the live list replaces it without flicker or loss")
+            ic.set_offline(True)
+            ip.reload()
+            ip.wait_for_selector(".books li", timeout=5000)
+            check("last list" in ip.text_content("#msg") and ip.locator(".books li").count() == n_books,
+                  "offline: the app still opens and shows the last list")
+            ic.set_offline(False)
+            # a newer version found in the background is used when you come back to the library, not mid-listening
+            ip.reload()
+            ip.wait_for_selector(".books li")
+            first_id = ip.evaluate("libraryBooks[0].id")
+            ip.evaluate("window.__same = 1; navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {data: 'update'}))")
+            ip.evaluate(f"location.hash = '#/read/{first_id}'")
+            ip.wait_for_function("document.querySelector('#now')?.textContent.length > 0")
+            check(ip.evaluate("window.__same") == 1, "no reload while a book is open")
+            ip.evaluate("location.hash = '#/'")
+            ip.wait_for_function("window.__same === undefined && document.querySelector('.books li')", timeout=10000)
+            check(True, "back in the library the newer version loads")
+            mf = ip.evaluate("fetch(document.querySelector('link[rel=manifest]').href, {credentials: 'include'}).then(r => r.json())")
+            check(mf["display"] == "standalone" and len(mf["icons"]) == 3, "manifest is linked and valid")
+            ic.close()
+
             # ---- phone
             ph = br.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
                                 user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148")
