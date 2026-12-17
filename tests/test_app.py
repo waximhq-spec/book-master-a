@@ -1,13 +1,14 @@
-"""End-to-end API tests with the offline mock model. Run: python -m pytest -q
+"""API tests for the audiobook reader's server. Run: python -m pytest -q
 Set TEST_DATABASE_URL=postgresql://... to run the same tests against Postgres (the tables are wiped first).
+The player itself (sentences, voices, sync) runs in the browser: see tests/browser_check.py.
 """
 
+import base64
+import hashlib
 import os
 import tempfile
-from pathlib import Path
 
 os.environ["BOOKMASTER_DATA"] = tempfile.mkdtemp()
-os.environ["BOOKMASTER_LLM"] = "mock"
 for _k in ("APP_PASSWORD", "VERCEL", "DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING"):
     os.environ.pop(_k, None)
 if os.environ.get("TEST_DATABASE_URL"):
@@ -15,216 +16,162 @@ if os.environ.get("TEST_DATABASE_URL"):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bookmaster import config, db, ingest  # noqa: E402
+from bookmaster import db, ingest  # noqa: E402
 
 if os.environ.get("DATABASE_URL"):  # start from empty tables
     _c = db.connect()
-    for _t in ("attempts", "mastery", "questions", "cards", "qa", "chapters", "pages", "books", "settings"):
+    for _t in ("positions", "chapters", "pages", "books"):
         _c.execute(f"DELETE FROM {_t}")
     _c.commit()
     _c.close()
 
 from bookmaster.app import app  # noqa: E402
 
-HERE = Path(__file__).parent
 client = TestClient(app)
+PROSE = ("The brand is not what you say it is. It is what they say it is. A good name is short, distinct and "
+         "easy to spell, and it should work across every channel the company uses. ")
 
 
-def run_analysis(book_id, overview=True):
-    """What the browser does: ask for one chapter at a time until none are left, then the overview."""
-    steps = 0
-    while client.get(f"/api/books/{book_id}").json()["full_text"]:
-        r = client.post(f"/api/books/{book_id}/step", json={})
-        assert r.status_code == 200, r.text
-        j = r.json()
-        if j["chapter"] is None:
-            break
-        assert j["error"] is None, j
-        steps += 1
-        assert steps < 50
-    if overview:
-        assert client.post(f"/api/books/{book_id}/overview").status_code == 200
-    return client.get(f"/api/books/{book_id}").json()
+def digest(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()
 
 
-def upload(name):
-    with open(HERE / name, "rb") as f:
-        return client.post("/api/books/upload", files={"file": (name, f, "application/pdf")})
-
-
-def test_full_flow():
-    r = upload("sample-bookmarks.pdf")
+def add(seed, kind, pages, outline=(), title="", author=""):
+    r = client.post("/api/ingest/start", json={"digest": digest(seed), "filename": f"{seed}.{kind}", "kind": kind,
+                                               "n_pages": len(pages), "title": title, "author": author})
     assert r.status_code == 200, r.text
-    bid = r.json()["id"]
-    assert upload("sample-bookmarks.pdf").json() == {"id": bid, "duplicate": True}  # cached, not re-processed
-
-    b = client.get(f"/api/books/{bid}").json()
-    assert [c["title"] for c in b["chapters"]][0].startswith("Chapter 1")
-    assert len(b["chapters"]) == 4 and b["chapters"][0]["from"] == "2"
-
-    assert b["remaining"] == 4
-    b = run_analysis(bid)
-    assert b["remaining"] == 0
-    assert all(c["status"] == "done" for c in b["chapters"])
-    assert b["overview"]["central_thesis"] and b["overview"]["based_on"] == "4 of 4 chapters analysed"
-
-    ch = client.get(f"/api/chapters/{b['chapters'][1]['id']}?text=true").json()
-    a = ch["analysis"]
-    assert a["thesis"] and a["concepts"] and a["arguments"][0]["basis"] in ("explicit", "implied")
-    assert ch["pages"] and ch["pages"][0]["label"] == "4"
-
-    # chapter already analysed: cached, no new model call
-    r = client.post(f"/api/books/{bid}/step", json={"chapter_id": ch["id"]}).json()
-    assert r == {"chapter": None, "remaining": 0}
-
-    ans = client.post(f"/api/books/{bid}/ask", json={"question": "What did Maria replace the pastry with?"}).json()
-    assert "p. " in ans["answer"] and ans["sources"]
-    assert any("Maria" in s["snippet"] or "pastry" in s["snippet"] for s in ans["sources"])
-
-    cards = client.get(f"/api/books/{bid}/cards").json()
-    assert cards
-    assert client.post(f"/api/cards/{cards[0]['id']}/review", json={"grade": 2}).json()["interval_days"] == 1
-    assert len(client.get(f"/api/books/{bid}/cards").json()) == len(cards) - 1
-
-    qs = client.get(f"/api/books/{bid}/quiz?n=5").json()
-    assert len(qs) == 5 and "answer" not in qs[0]
-    res = client.post(f"/api/questions/{qs[0]['id']}/answer", json={"choice": 0}).json()
-    assert res["correct"] is True and res["mastery"] > 0.3
-
-    notes = client.get(f"/api/books/{bid}/notes.md").text
-    assert "## Chapter 1" in notes and "Key concepts" in notes
-    assert "Chapter" in client.get(f"/api/books/{bid}/cards.csv").text
-    assert client.delete(f"/api/books/{bid}").json() == {"ok": True}
+    j = r.json()
+    if j["duplicate"]:
+        return j
+    r = client.post(f"/api/ingest/{j['id']}/pages", json={"first": 0, "pages": pages})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/ingest/{j['id']}/finish", json={"outline": list(outline)})
+    assert r.status_code == 200, r.text
+    return j
 
 
-def test_headings_without_bookmarks():
-    bid = upload("sample-plain.pdf").json()["id"]
-    titles = [c["title"] for c in client.get(f"/api/books/{bid}").json()["chapters"]]
-    assert titles == ["Chapter 1: Why Small Steps Win", "Chapter 2: The Habit Loop",
-                      "Chapter 3: Designing Your Environment", "Chapter 4: Identity and Long-Term Change"]
+def pdf_pages(n=12):
+    out = []
+    for i in range(n):
+        body = f"Chapter {i // 4 + 1}\n" if i % 4 == 0 else ""
+        out.append({"label": str(i + 1), "text": f"THE BRAND GAP\n{body}{PROSE * 3}\n{i + 1}"})
+    return out
+
+
+def test_pdf_book_end_to_end():
+    j = add("pdf-1", "pdf", pdf_pages(), outline=[{"depth": 0, "title": "Chapter 1", "page": 0},
+                                                  {"depth": 0, "title": "Chapter 2", "page": 4},
+                                                  {"depth": 0, "title": "Chapter 3", "page": 8}],
+            title="The Brand Gap", author="Marty Neumeier")
+    assert j["duplicate"] is False
+    assert add("pdf-1", "pdf", pdf_pages()) == {"id": j["id"], "duplicate": True}   # never stored twice
+
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert b["title"] == "The Brand Gap" and b["author"] == "Marty Neumeier" and b["kind"] == "pdf"
+    assert [c["title"] for c in b["chapters"]] == ["Chapter 1", "Chapter 2", "Chapter 3"]
+    assert [c["first"] for c in b["chapters"]] == [0, 4, 8]
+    assert len(b["pages"]) == 12 and b["position"] is None
+    # the running header and the page numbers are not read aloud
+    assert all("THE BRAND GAP" not in p for p in b["pages"])
+    assert all(not p.rstrip().split("\n")[-1].strip().isdigit() for p in b["pages"])
+    assert "The brand is not what you say it is." in b["pages"][1]
+
+
+def test_position_is_saved_and_listed():
+    j = add("pdf-2", "pdf", pdf_pages(8))
+    bid = j["id"]
+    assert client.put(f"/api/books/{bid}/position", json={"sentence": 25, "total": 100}).status_code == 200
+    assert client.put(f"/api/books/{bid}/position", json={"sentence": 40, "total": 100}).status_code == 200
+    pos = client.get(f"/api/books/{bid}").json()["position"]
+    assert pos["sentence"] == 40 and pos["total"] == 100 and pos["updated"] > 0
+    row = next(b for b in client.get("/api/books").json() if b["id"] == bid)
+    assert row["progress"] == 0.4 and row["kind"] == "pdf" and row["words"] > 100
+    assert client.put(f"/api/books/{bid}/position", json={"sentence": -1, "total": 1}).status_code == 422
+
+
+def test_epub_chapters_from_contents_and_fallback():
+    pages = [{"label": str(i + 1), "text": f"Heading {i}\n\n{PROSE * 2}"} for i in range(5)]
+    j = add("epub-1", "epub", pages, outline=[{"depth": 0, "title": "One", "page": 1}, {"depth": 0, "title": "Two", "page": 3},
+                                              {"depth": 1, "title": "Two, part b", "page": 4}])
+    b = client.get(f"/api/books/{j['id']}").json()
+    assert b["kind"] == "epub"
+    assert [(c["title"], c["first"]) for c in b["chapters"]] == [("One", 1), ("Two", 3), ("Two, part b", 4)]   # <3 top-level: sub-entries count
+    # no table of contents: each section becomes a part
+    j2 = add("epub-2", "epub", pages)
+    titles = [c["title"] for c in client.get(f"/api/books/{j2['id']}").json()["chapters"]]
+    assert titles == ["Part 1", "Part 2", "Part 3", "Part 4", "Part 5"]
+
+
+def test_front_matter_is_marked():
+    pages = [{"label": "i", "text": "Contents\nOne 1\nTwo 9"}] + [{"label": str(i), "text": PROSE * 3} for i in range(1, 7)]
+    j = add("epub-3", "epub", pages, outline=[{"depth": 0, "title": "Contents", "page": 0},
+                                              {"depth": 0, "title": "One", "page": 1}, {"depth": 0, "title": "Two", "page": 4}])
+    ch = client.get(f"/api/books/{j['id']}").json()["chapters"]
+    assert [c["matter"] for c in ch] == [True, False, False]
 
 
 def test_text_book_and_refusals():
-    text = "\n\n".join(f"CHAPTER {r}\n\n" + ("This is a sentence about idea number %s in the book. " % r) * 40
-                       for r in ("I", "II", "III"))
-    pages, starts, meta = ingest.extract_text(text)
-    assert [s[0] for s in starts] == ["CHAPTER I", "CHAPTER II", "CHAPTER III"]
-    r = client.post("/api/books/upload", files={"file": ("x.exe", b"MZ\x00\x01", "application/octet-stream")})
+    j = add("txt-1", "text", [{"label": "1", "text": PROSE * 10}, {"label": "2", "text": PROSE * 10}])
+    assert client.get(f"/api/books/{j['id']}").json()["chapters"][0]["title"] == "Part 1"
+    # a scanned PDF: pages but no text
+    r = client.post("/api/ingest/start", json={"digest": digest("scan"), "filename": "scan.pdf", "kind": "pdf", "n_pages": 3})
+    bid = r.json()["id"]
+    client.post(f"/api/ingest/{bid}/pages", json={"first": 0, "pages": [{"label": str(i), "text": ""} for i in range(3)]})
+    r = client.post(f"/api/ingest/{bid}/finish", json={"outline": []})
+    assert r.status_code == 400 and "OCR" in r.json()["detail"]
+    r = client.post("/api/ingest/start", json={"digest": digest("x"), "filename": "x.docx", "kind": "docx", "n_pages": 1})
     assert r.status_code == 400
-    r = client.post("/api/books/upload", files={"file": ("scan.pdf", b"%PDF-1.4 garbage", "application/pdf")})
-    assert r.status_code == 400
-
-
-def test_static_ui():
-    r = client.get("/")
-    assert r.status_code == 200 and "Book Master" in r.text
-
-
-def test_metadata_only_book_is_labelled(monkeypatch):
-    from bookmaster import sources
-    monkeypatch.setattr(sources, "openlibrary_work", lambda key: {"description": "A book about habits."})
-    bid = client.post("/api/books/from-title", json={"source": "openlibrary", "title": "Some Book",
-                                                      "author": "Someone", "key": "/works/OL1W"}).json()["id"]
-    b = client.get(f"/api/books/{bid}").json()
-    assert b["full_text"] == 0 and b["chapters"] == []
-    assert client.post(f"/api/books/{bid}/step", json={}).status_code == 400   # nothing to analyse chapter by chapter
-    b = run_analysis(bid)
-    assert b["overview"]["metadata_only"] is True
-    assert "Metadata-only" in client.get(f"/api/books/{bid}/notes.md").text
-
-
-def test_no_model_configured(monkeypatch):
-    monkeypatch.setenv("BOOKMASTER_LLM", "")
-    bid = upload("sample-plain.pdf").json()["id"]
-    r = client.post(f"/api/books/{bid}/step", json={})
-    assert r.status_code == 400 and "Settings" in r.json()["detail"]
-    r = client.post(f"/api/books/{bid}/ask", json={"question": "What is the habit loop?"})
-    assert r.status_code == 400
-
-
-def _browser_upload(name):
-    """Mimic the browser: read pages + outline itself, then send them to the server in batches."""
-    from pypdf import PdfReader
-    data = (HERE / name).read_bytes()
-    r = PdfReader(str(HERE / name))
-    labels = list(r.page_labels)
-    texts = [p.extract_text() or "" for p in r.pages]
-    outline = []
-
-    def walk(items, depth):
-        for it in items:
-            if isinstance(it, list):
-                walk(it, depth + 1)
-            else:
-                outline.append({"depth": depth, "title": str(it.title), "page": r.get_destination_page_number(it)})
-    walk(r.outline, 0)
-    st = client.post("/api/ingest/start", json={"digest": ingest.sha256(data), "filename": name,
-                                                "n_pages": len(texts), "title": "", "author": ""})
-    assert st.status_code == 200, st.text
-    j = st.json()
-    if j["duplicate"]:
-        return j["id"], True
-    for i in range(0, len(texts), 3):
-        pages = [{"label": labels[k], "text": texts[k]} for k in range(i, min(i + 3, len(texts)))]
-        assert client.post(f"/api/ingest/{j['id']}/pages", json={"first": i, "pages": pages}).status_code == 200
-    r = client.post(f"/api/ingest/{j['id']}/finish", json={"outline": outline})
-    assert r.status_code == 200, r.text
-    return j["id"], False
-
-
-def test_browser_side_pdf_ingest():
-    bid, dup = _browser_upload("sample-bookmarks.pdf")
-    b = client.get(f"/api/books/{bid}").json()
-    assert not dup and b["meta"].get("chapter_method") == "bookmarks" and "incomplete" not in b["meta"]
-    assert len(b["chapters"]) == 4 and b["chapters"][0]["from"] == "2"
-    assert _browser_upload("sample-bookmarks.pdf") == (bid, True)
-    assert any(x["id"] == bid for x in client.get("/api/books").json())
-    ans = client.post(f"/api/books/{bid}/ask", json={"question": "What did Maria replace the pastry with?"}).json()
-    assert ans["sources"]
 
 
 def test_unfinished_upload_is_hidden_and_restartable():
-    data = b"%PDF-fake-but-hashable"
-    digest = ingest.sha256(data)
-    first = client.post("/api/ingest/start", json={"digest": digest, "filename": "half.pdf", "n_pages": 5}).json()
-    assert first["duplicate"] is False
-    assert all(b["id"] != first["id"] for b in client.get("/api/books").json())
-    r = client.post(f"/api/ingest/{first['id']}/finish", json={"outline": []})
-    assert r.status_code == 400 and "pages arrived" in r.json()["detail"]
-    again = client.post("/api/ingest/start", json={"digest": digest, "filename": "half.pdf", "n_pages": 5}).json()
-    assert again["duplicate"] is False
+    r = client.post("/api/ingest/start", json={"digest": digest("half"), "filename": "half.pdf", "kind": "pdf", "n_pages": 4})
+    bid = r.json()["id"]
+    client.post(f"/api/ingest/{bid}/pages", json={"first": 0, "pages": [{"label": "1", "text": PROSE}]})
+    assert bid not in [b["id"] for b in client.get("/api/books").json()]
+    assert client.get(f"/api/books/{bid}").status_code == 404
+    r = client.post(f"/api/ingest/{bid}/finish", json={"outline": []})
+    assert r.status_code == 400 and "1 of 4" in r.json()["detail"]
+    r = client.post("/api/ingest/start", json={"digest": digest("half"), "filename": "half.pdf", "kind": "pdf", "n_pages": 4})
+    assert r.json()["duplicate"] is False
+
+
+def test_delete():
+    j = add("txt-del", "text", [{"label": "1", "text": PROSE * 10}])
+    client.put(f"/api/books/{j['id']}/position", json={"sentence": 3, "total": 9})
+    assert client.delete(f"/api/books/{j['id']}").status_code == 200
+    assert client.get(f"/api/books/{j['id']}").status_code == 404
+    assert j["id"] not in [b["id"] for b in client.get("/api/books").json()]
+
+
+def test_strip_running_keeps_body_text():
+    pages = [f"Brand Gap · {i}\n{PROSE}\nPage {i}" for i in range(1, 11)]
+    out = ingest.strip_running(pages)
+    assert all(o.strip() == PROSE.strip() for o in out)
+    assert ingest.strip_running(["Short book\nhello."]) == ["Short book\nhello."]   # too few pages to judge
+
+
+def test_static_player_and_isolation_headers():
+    r = client.get("/")
+    assert r.status_code == 200 and '<div id="app">' in r.text
+    assert r.headers["cross-origin-opener-policy"] == "same-origin"
+    assert r.headers["cross-origin-embedder-policy"] == "credentialless"
+    for f in ("/app.js", "/style.css", "/tts-worker.js", "/vendor/kokoro.web.js", "/vendor/pdf.min.mjs"):
+        assert client.get(f).status_code == 200, f
+    # the old study features are gone
+    assert client.get("/api/settings").status_code in (404, 405)
+    assert client.post("/api/books/1/step", json={}).status_code in (404, 405)
 
 
 def test_password_gate(monkeypatch):
     monkeypatch.setenv("APP_PASSWORD", "s3cret-pass")
     assert client.get("/api/books").status_code == 401
-    assert client.get("/").status_code == 401
-    assert client.get("/api/books", auth=("me", "wrong")).status_code == 401
-    assert client.get("/api/books", auth=("anyone", "s3cret-pass")).status_code == 200
-    assert client.get("/", auth=("anyone", "s3cret-pass")).status_code == 200
+    bad = base64.b64encode(b"me:wrong").decode()
+    assert client.get("/api/books", headers={"Authorization": f"Basic {bad}"}).status_code == 401
+    good = base64.b64encode(b"me:s3cret-pass").decode()
+    assert client.get("/api/books", headers={"Authorization": f"Basic {good}"}).status_code == 200
 
 
 def test_hosted_without_password_stays_closed(monkeypatch):
     monkeypatch.setenv("VERCEL", "1")
     r = client.get("/api/books")
     assert r.status_code == 503 and "APP_PASSWORD" in r.json()["detail"]
-
-
-def test_settings_saved_in_database_and_applied(monkeypatch):
-    for k in ("BOOKMASTER_LLM", "OPENAI_API_KEY", "OPENAI_BASE_URL", "BOOKMASTER_MODEL"):
-        monkeypatch.delenv(k, raising=False)
-    config._cache["t"] = 0.0
-    con = db.connect()
-    con.execute("DELETE FROM settings")
-    con.commit()
-    con.close()
-    config._cache["t"] = 0.0
-    r = client.post("/api/settings", json={"preset": "gemini", "api_key": ""})
-    assert r.status_code == 400
-    r = client.post("/api/settings", json={"preset": "gemini", "api_key": "AIza-test-key-1234"}).json()
-    assert r["llm"]["configured"] and r["llm"]["model"] == "gemini-3.5-flash-lite"
-    s = client.get("/api/settings").json()
-    assert s["preset"] == "gemini" and s["key_hint"] == "…1234" and "AIza" not in str(s)
-    # saving again without a new key keeps the stored one
-    assert client.post("/api/settings", json={"preset": "gemini", "api_key": "", "model": "gemini-2.5-pro"}).status_code == 200
-    assert client.get("/api/settings").json()["model"] == "gemini-2.5-pro"

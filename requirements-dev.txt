@@ -1,4 +1,3 @@
 -r requirements.txt
 pytest>=8
 httpx>=0.27
-reportlab>=4  # only for scripts/make_sample_pdf.py

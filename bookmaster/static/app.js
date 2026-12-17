@@ -1,569 +1,696 @@
-// Book Master AI — single-page UI. Hash routes, no build step, every value escaped before display.
+// Book Master — a minimal audiobook reader. Black screen, white text, the voice reads, the text follows.
+// No build step. Two routes: #/ (library) and #/read/<id> (player). Every value is escaped before display.
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
-const main = $("#main"), side = $("#side");
+const app = $("#app");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-let pollTimer = null, current = { book: null };
-let job = null;                 // the analysis running in this tab: {bookId, msg, done, total}
-const jobNotes = {};            // last result per book, shown until you leave the page
-const isRunning = (b) => !!job && job.bookId === (b.id ?? b);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
 
 async function api(path, opts = {}) {
   const init = { ...opts };
   if (opts.json !== undefined) { init.method = init.method || "POST"; init.headers = { "Content-Type": "application/json" }; init.body = JSON.stringify(opts.json); }
   const r = await fetch(path, init);
-  const ct = r.headers.get("content-type") || "";
-  const data = ct.includes("json") ? await r.json().catch(() => ({})) : await r.text();
-  if (!r.ok) {
-    if (r.status === 504 || r.status === 502 && typeof data === "string") throw new Error("The server took too long to answer. Try again; finished chapters are kept.");
-    throw new Error((data && data.detail) ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `Error ${r.status}`);
-  }
+  const data = (r.headers.get("content-type") || "").includes("json") ? await r.json().catch(() => ({})) : await r.text();
+  if (!r.ok) throw new Error(data && typeof data.detail === "string" ? data.detail : `Error ${r.status}`);
   return data;
 }
-function toast(msg) {
-  if (/API key|AI model set/i.test(msg)) msg = "Add your API key first: click “Set up AI model” at the top right"; const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3500); }
-
-// Model output can be a plain string or an object such as {text, ref}: turn it into text.
-const TEXT_KEYS = ["text", "point", "takeaway", "detail", "content", "statement", "description", "summary", "claim"];
-function txt(x) {
-  if (x == null) return "";
-  if (typeof x === "string") return x;
-  if (Array.isArray(x)) return x.map(txt).join(" ");
-  if (typeof x === "object") {
-    const k = TEXT_KEYS.find((k) => x[k]);
-    const body = k ? txt(x[k]) : Object.entries(x).filter(([k, v]) => k !== "ref" && k !== "basis" && typeof v === "string").map(([, v]) => v).join(" ");
-    const r = typeof x.ref === "string" ? x.ref.trim() : "";
-    return body && r && !body.includes(r) ? `${body} (${r})` : body;
-  }
-  return String(x);
-}
-// Inline markup: escape first, then bold, location refs and provenance tags.
-function inline(s) {
-  return esc(txt(s))
-    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
-    .replace(/\[(Book)\]/g, '<span class="tag book">Book</span>')
-    .replace(/\[(Implied)\]/g, '<span class="tag implied">Implied</span>')
-    .replace(/\[(Interpretation)\]/g, '<span class="tag interp">Interpretation</span>')
-    .replace(/\(((?:p\.|pp\.|loc) [^)]{1,30})\)/g, '<span class="ref">$1</span>');
-}
-function md(s) {
-  const out = []; let list = false;
-  for (const raw of String(s || "").split("\n")) {
-    const l = raw.trim();
-    const m = l.match(/^[-*•]\s+(.*)$/) || l.match(/^\d+[.)]\s+(.*)$/);
-    if (m) { if (!list) { out.push("<ul>"); list = true; } out.push(`<li>${inline(m[1])}</li>`); continue; }
-    if (list) { out.push("</ul>"); list = false; }
-    const h = l.match(/^#{1,4}\s+(.*)$/);
-    if (h) out.push(`<h3>${inline(h[1])}</h3>`); else if (l) out.push(`<p>${inline(l)}</p>`);
-  }
-  if (list) out.push("</ul>");
-  return out.join("");
-}
-const paras = (s) => String(s || "").split(/\n\s*\n/).filter(Boolean).map((p) => `<p>${inline(p)}</p>`).join("");
-const ref = (r) => r ? ` <span class="ref">${esc(r)}</span>` : "";
-const basisTag = (b) => /implied/i.test(b) ? '<span class="tag implied">Implied</span>' : /interp/i.test(b) ? '<span class="tag interp">Interpretation</span>' : '<span class="tag book">Book</span>';
-const KEY = `<div class="key"><span><span class="tag book">Book</span>the author says it</span><span><span class="tag implied">Implied</span>the text implies it</span><span><span class="tag interp">Interpretation</span>the AI's own view</span></div>`;
-
-// ------------------------------------------------------------------ status + router
-async function loadStatus() {
-  try {
-    const s = (await api("/api/status")).llm, el = $("#model");
-    el.textContent = s.configured ? `Model: ${s.model}` : "Set up AI model";
-    el.className = "model" + (s.configured && s.provider !== "mock" ? "" : " warn");
-    el.title = s.note || "";
-    window.LLM = s;
-  } catch { /* server down: routes will show the error */ }
-}
-
-async function route() {
-  clearTimeout(pollTimer);
-  side.classList.remove("open"); $("#menu").setAttribute("aria-expanded", "false");
-  const parts = location.hash.replace(/^#\/?/, "").split("?")[0].split("/").filter(Boolean);
-  try {
-    if (parts[0] === "book") {
-      const id = +parts[1];
-      current.book = await api(`/api/books/${id}`);
-      renderSide(current.book, parts.slice(2).join("/"));
-      const v = parts[2];
-      if (v === "ch") await viewChapter(+parts[3]);
-      else if (v === "ask") await viewAsk();
-      else if (v === "cards") await viewCards();
-      else if (v === "quiz") await viewQuiz();
-      else if (v === "notes") await viewNotes();
-      else if (v === "concepts") await viewConcepts();
-      else viewOverview();
-    } else if (parts[0] === "settings") { current.book = null; await viewSettings(); }
-    else { current.book = null; await viewLibrary(); }
-  } catch (e) { main.innerHTML = `<div class="col"><h1>Something went wrong</h1><p class="err">${esc(e.message)}</p><p><a href="#/">Back to the library</a></p></div>`; }
-  main.focus({ preventScroll: true });
-}
-window.addEventListener("hashchange", () => { window.scrollTo(0, 0); route(); });
-$("#menu").onclick = () => { const o = side.classList.toggle("open"); $("#menu").setAttribute("aria-expanded", o); };
-
-function renderSide(b, here) {
-  const link = (href, label, extra = "") => `<a href="#/book/${b.id}${href}" class="${here === href.slice(1) ? "on" : ""}">${extra}${esc(label)}</a>`;
-  const chs = b.chapters.map((c) => `<a href="#/book/${b.id}/ch/${c.id}" class="${here === "ch/" + c.id ? "on" : ""}" title="${esc(c.status)}">
-      <span class="dot ${c.status}"></span><span>${esc(c.title)}</span><span class="pg">${c.from ? esc((b.ref_kind === "loc" ? "loc " : "p. ") + c.from) : ""}</span></a>`).join("");
-  side.innerHTML = `<h2>${esc(b.title)}</h2><p class="by">${esc(b.author || (b.full_text ? "" : "metadata only"))}</p>
-    ${link("", "Overview & progress")}${link("/ask", "Ask the tutor")}${link("/cards", `Flashcards${b.stats.cards_due ? " (" + b.stats.cards_due + " due)" : ""}`)}
-    ${link("/quiz", "Quiz")}${link("/concepts", "Concept connections")}${link("/notes", "Revision notes")}
-    ${b.chapters.length ? `<div class="grp">Chapters</div>${chs}` : ""}
-    <div class="grp"><a href="#/">← All books</a></div>`;
-}
-
-// ------------------------------------------------------------------ library
-async function viewLibrary() {
-  side.innerHTML = `<h2>Library</h2><p class="by">Upload a book, then study it chapter by chapter.</p>`;
-  const books = await api("/api/books");
-  const warn = window.LLM && !window.LLM.configured ? `<div class="notice">No AI model is set up yet. <a href="#/settings">Add your API key</a> to analyse books and use the tutor. You can still upload and read books.</div>` : "";
-  main.innerHTML = `<div class="col">
-    <h1>Your books</h1><p class="sub">Every chapter explained in depth, with the author's claims kept apart from the AI's commentary.</p>${warn}
-    <div class="panel"><label class="drop" id="drop" tabindex="0"><input type="file" id="file" accept=".pdf,.txt,.md" hidden>
-      <b>Upload a book PDF</b><br><span class="sub">Drop it here or choose a file. Text and Markdown files work too.</span></label>
-      <p id="upmsg" class="sub" style="margin:10px 0 0"></p></div>
-    <div class="panel"><h3 style="margin-top:0">Or find a book by title</h3>
-      <form id="look" class="row"><input type="text" name="title" placeholder="Title" required style="flex:2 1 200px">
-      <input type="text" name="author" placeholder="Author (optional)" style="flex:1 1 150px"><button class="btn">Search</button></form>
-      <div id="results"></div></div>
-    <h2>Library</h2>
-    ${books.length ? `<ul class="books">${books.map(bookRow).join("")}</ul>` : `<p class="sub">No books yet. Upload a PDF above to start.</p>`}
-  </div>`;
-  const file = $("#file"), drop = $("#drop");
-  file.onchange = () => file.files[0] && uploadFile(file.files[0]);
-  drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } };
-  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
-  drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); e.dataTransfer.files[0] && uploadFile(e.dataTransfer.files[0]); };
-  $("#look").onsubmit = lookup;
-}
-function bookRow(b) {
-  const prog = b.full_text ? `${b.chapters_done}/${b.chapters_total} chapters analysed` : "Metadata only, no full text";
-  return `<li><span class="spine ${b.full_text ? "" : "meta"}"></span><div style="flex:1;min-width:0">
-    <a class="t" href="#/book/${b.id}">${esc(b.title)}</a><div class="m">${esc(b.author || "")}${b.author ? " — " : ""}${prog}${b.pages ? `, ${b.pages} ${b.source === "pdf" ? "pages" : "locations"}` : ""}${b.cards_due ? `, ${b.cards_due} cards due` : ""}${isRunning(b) ? ", analysing now" : ""}</div></div>
-    <button class="btn" data-del="${b.id}" aria-label="Delete ${esc(b.title)}">Delete</button></li>`;
-}
-main.addEventListener("click", async (e) => {
-  const del = e.target.closest("[data-del]");
-  if (!del) return;
-  if (!confirm("Delete this book and all its notes, cards and quiz history?")) return;
-  try { await api(`/api/books/${del.dataset.del}`, { method: "DELETE" }); toast("Book deleted"); route(); } catch (err) { toast(err.message); }
-});
-const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
 async function post(path, json, tries = 3) {
   for (let i = 1; ; i++) {
     try { return await api(path, { json }); }
-    catch (e) { if (i >= tries || /password|selectable|OCR|not open|arrived/i.test(e.message)) throw e; await new Promise((r) => setTimeout(r, 800 * i)); }
+    catch (e) { if (i >= tries || /not open|arrived|readable|unusual|only PDF/i.test(e.message)) throw e; await new Promise((r) => setTimeout(r, 800 * i)); }
   }
 }
+
+// ================================================================== routing
+let player = null;
+function route() {
+  if (player) { player.close(); player = null; }
+  const m = location.hash.match(/^#\/read\/(\d+)/);
+  if (m) openReader(+m[1]); else library();
+}
+addEventListener("hashchange", route);
+
+// ================================================================== library
+async function library() {
+  document.title = "Book Master";
+  document.body.className = "lib-page";
+  app.innerHTML = `<main class="lib"><p class="brand">Book Master</p><ul class="books" id="books"></ul>
+    <label class="add" tabindex="0">Add a book<input type="file" id="file" accept=".pdf,.epub,.txt,application/pdf,application/epub+zip,text/plain" hidden></label>
+    <p class="msg" id="msg" role="status" aria-live="polite"></p></main>`;
+  $("#file").onchange = (e) => e.target.files[0] && addBook(e.target.files[0]);
+  $(".add").onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#file").click(); } };
+  let list = [];
+  try { list = await api("/api/books"); } catch (e) { $("#msg").textContent = e.message; }
+  const ul = $("#books");
+  if (!ul) return;
+  if (!list.length) { ul.outerHTML = `<p class="hint">PDF, EPUB or text. Drop a file anywhere, or</p>`; return; }
+  ul.innerHTML = list.map((b) => {
+    const p = Math.round((b.progress || 0) * 100);
+    const info = [b.author, p ? `${p}%` : (b.words ? hours(b.words) : "")].filter(Boolean).join(" · ");
+    return `<li><a href="#/read/${b.id}"><span class="t">${esc(b.title)}</span><span class="m">${esc(info)}</span></a>
+      <button class="del" data-del="${b.id}" aria-label="Remove ${esc(b.title)}">×</button></li>`;
+  }).join("");
+  ul.onclick = async (e) => {
+    const d = e.target.closest("[data-del]");
+    if (!d || !confirm("Remove this book from your library?")) return;
+    try { await api(`/api/books/${d.dataset.del}`, { method: "DELETE" }); library(); } catch (err) { $("#msg").textContent = err.message; }
+  };
+}
+const hours = (w, rate = 1) => { const m = Math.round(w / (160 * rate)); return m < 60 ? `${Math.max(1, m)} min` : `${Math.floor(m / 60)}h ${m % 60}m`; };
+
+addEventListener("dragover", (e) => { if (!player) e.preventDefault(); });
+addEventListener("drop", (e) => { if (player) return; e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) addBook(f); });
+
+// ================================================================== reading files in the browser
+const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+async function addBook(f) {
+  const msg = $("#msg"), say = (t) => { if (msg) { msg.textContent = t; msg.className = "msg"; } };
+  try {
+    const kind = /\.epub$/i.test(f.name) || f.type === "application/epub+zip" ? "epub"
+      : /\.pdf$/i.test(f.name) || f.type === "application/pdf" ? "pdf"
+      : /\.(txt|md|text)$/i.test(f.name) || f.type.startsWith("text/") ? "text" : null;
+    if (!kind) throw new Error("Choose a PDF, EPUB or text file.");
+    say(`Opening “${f.name}”…`);
+    const buf = await f.arrayBuffer();
+    const digest = hex(await crypto.subtle.digest("SHA-256", buf));
+    const book = kind === "pdf" ? await readPdf(buf, say) : kind === "epub" ? await readEpub(buf, say) : readText(buf);
+    if (!book.pages.length) throw new Error("No text found in this file.");
+    const start = await post("/api/ingest/start", { digest, filename: f.name, kind, n_pages: book.pages.length, title: book.title || "", author: book.author || "" });
+    if (!start.duplicate) {
+      let batch = [], first = 0, chars = 0;
+      const flush = async () => { if (batch.length) { await post(`/api/ingest/${start.id}/pages`, { first, pages: batch }); first += batch.length; batch = []; chars = 0; } };
+      for (const [k, p] of book.pages.entries()) {
+        batch.push(p); chars += p.text.length;
+        if (chars > 600000 || batch.length >= 150) { say(`Saving… ${Math.round(100 * k / book.pages.length)}%`); await flush(); }
+      }
+      await flush();
+      await post(`/api/ingest/${start.id}/finish`, { outline: book.outline });
+    }
+    location.hash = `#/read/${start.id}`;
+  } catch (e) {
+    if (msg) { msg.textContent = e.message || String(e); msg.className = "msg err"; }
+  }
+}
+
+// ---- PDF (pdf.js)
 async function pageText(page) {
   const tc = await page.getTextContent();
   let out = "", prev = null;
   for (const it of tc.items) {
     if (!("str" in it)) continue;
     const [, , , , x, y] = it.transform, h = it.height || 10;
-    if (prev && Math.abs(y - prev.y) > h * 0.5) out += "\n";                     // new line
-    else if (prev && x - prev.end > h * 0.15 && !/\s$/.test(out) && !/^\s/.test(it.str)) out += " "; // gap between words
+    if (prev && Math.abs(y - prev.y) > h * 0.5 && !out.endsWith("\n")) out += "\n";
+    else if (prev && x - prev.end > h * 0.15 && !/\s$/.test(out) && !/^\s/.test(it.str)) out += " ";
     out += it.str;
     if (it.hasEOL) out += "\n";
     prev = { y, end: x + (it.width || 0) };
   }
   return out;
 }
-async function flatOutline(pdf) {
-  const out = [];
+async function readPdf(buf, say) {
+  const pdfjs = await import("/vendor/pdf.min.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.mjs";
+  let pdf;
+  try { pdf = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise; }
+  catch (e) { throw new Error(e.name === "PasswordException" ? "This PDF is password-protected." : `Could not read this PDF (${e.message || e.name}).`); }
+  const info = (await pdf.getMetadata().catch(() => null))?.info || {};
+  const labels = (await pdf.getPageLabels().catch(() => null)) || [];
+  const pages = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    if (n % 5 === 1) say(`Reading page ${n} of ${pdf.numPages}…`);
+    const page = await pdf.getPage(n);
+    pages.push({ label: labels[n - 1] || String(n), text: await pageText(page) });
+    page.cleanup();
+  }
+  const outline = [];
   async function walk(list, depth) {
     for (const it of list || []) {
       try {
         let dest = it.dest;
         if (typeof dest === "string") dest = await pdf.getDestination(dest);
-        if (Array.isArray(dest) && dest[0] != null) {
-          const idx = typeof dest[0] === "object" ? await pdf.getPageIndex(dest[0]) : dest[0];
-          if (it.title) out.push({ depth, title: it.title, page: idx });
+        if (Array.isArray(dest) && dest[0] != null && it.title) {
+          outline.push({ depth, title: it.title, page: typeof dest[0] === "object" ? await pdf.getPageIndex(dest[0]) : dest[0] });
         }
       } catch { /* a broken bookmark is skipped */ }
       await walk(it.items, depth + 1);
     }
   }
   await walk(await pdf.getOutline().catch(() => null), 0);
+  pdf.destroy();
+  return { title: info.Title, author: info.Author, pages, outline };
+}
+
+// ---- EPUB: a zip of XHTML files. Read with the browser's own deflate, no library.
+function unzip(buf) {
+  const dv = new DataView(buf), files = new Map();
+  let e = buf.byteLength - 22;
+  while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error("This EPUB file is damaged (not a zip archive).");
+  let p = dv.getUint32(e + 16, true);
+  for (let k = dv.getUint16(e + 10, true); k > 0 && dv.getUint32(p, true) === 0x02014b50; k--) {
+    const nlen = dv.getUint16(p + 28, true), name = new TextDecoder().decode(new Uint8Array(buf, p + 46, nlen));
+    files.set(name, { method: dv.getUint16(p + 10, true), size: dv.getUint32(p + 20, true), at: dv.getUint32(p + 42, true) });
+    p += 46 + nlen + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+  }
+  return {
+    has: (n) => files.has(n),
+    async text(name) {
+      const f = files.get(name) || files.get(decodeURIComponent(name));
+      if (!f) return null;
+      const start = f.at + 30 + dv.getUint16(f.at + 26, true) + dv.getUint16(f.at + 28, true);
+      const raw = new Uint8Array(buf, start, f.size);
+      const bytes = f.method === 0 ? raw : new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+      return new TextDecoder().decode(bytes);
+    },
+  };
+}
+const parseXml = (s, type = "application/xml") => new DOMParser().parseFromString(s, type);
+function resolvePath(base, href) {
+  const parts = (base.replace(/[^/]*$/, "") + decodeURIComponent(href.split("#")[0])).split("/"), out = [];
+  for (const p of parts) { if (p === "..") out.pop(); else if (p && p !== ".") out.push(p); }
+  return out.join("/");
+}
+const SKIP = new Set(["script", "style", "head", "noscript", "svg", "math", "nav"]);
+const BLOCK = new Set(["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "section", "article", "tr", "dd", "dt",
+  "figcaption", "pre", "header", "footer", "aside", "table", "ul", "ol", "hr", "body", "caption"]);
+function domText(root) {
+  let out = "";
+  (function walk(n) {
+    if (n.nodeType === 3) { out += n.data.replace(/\s+/g, " "); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.localName.toLowerCase(), type = (n.getAttribute("epub:type") || n.getAttribute("role") || "").toLowerCase();
+    if (SKIP.has(tag) || /footnote|endnote|pagebreak|noteref|doc-noteref|doc-pagebreak/.test(type)) return;
+    if (tag === "sup" && n.textContent.trim().length <= 3) return;   // footnote markers
+    if (tag === "br") { out += "\n"; return; }
+    const block = BLOCK.has(tag);
+    if (block) out += "\n\n";
+    for (const c of n.childNodes) walk(c);
+    if (block) out += "\n\n";
+  })(root);
+  return out.replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+async function readEpub(buf, say) {
+  const zip = unzip(buf);
+  const enc = await zip.text("META-INF/encryption.xml");
+  if (enc && /EncryptedData/.test(enc) && !/obfuscation|font/i.test(enc)) throw new Error("This EPUB is DRM-protected, so its text can't be read. Use a DRM-free copy.");
+  const container = parseXml(await zip.text("META-INF/container.xml") || "");
+  const opfPath = container.querySelector("rootfile")?.getAttribute("full-path");
+  if (!opfPath) throw new Error("This EPUB has no package file.");
+  const opf = parseXml(await zip.text(opfPath));
+  const md = (tag) => opf.getElementsByTagNameNS("*", tag)[0]?.textContent.trim() || "";
+  const manifest = new Map();
+  for (const it of opf.getElementsByTagNameNS("*", "item")) {
+    manifest.set(it.getAttribute("id"), { href: resolvePath(opfPath, it.getAttribute("href")), type: it.getAttribute("media-type") || "", props: it.getAttribute("properties") || "" });
+  }
+  const spineEl = opf.getElementsByTagNameNS("*", "spine")[0];
+  const spine = [...opf.getElementsByTagNameNS("*", "itemref")].map((r) => manifest.get(r.getAttribute("idref"))).filter((m) => m && /html/.test(m.type));
+  // table of contents: EPUB 3 nav document, else EPUB 2 NCX
+  const toc = [];
+  const navItem = [...manifest.values()].find((m) => /\bnav\b/.test(m.props));
+  if (navItem) {
+    const doc = parseXml(await zip.text(navItem.href) || "", "text/html");
+    const nav = [...doc.querySelectorAll("nav")].find((n) => /toc/.test(n.getAttribute("epub:type") || "")) || doc.querySelector("nav");
+    (function walk(ol, depth) {
+      for (const li of ol?.children || []) {
+        const a = li.querySelector(":scope > a, :scope > span > a");
+        if (a?.getAttribute("href")) toc.push({ depth, title: a.textContent.replace(/\s+/g, " ").trim(), file: resolvePath(navItem.href, a.getAttribute("href")) });
+        walk(li.querySelector(":scope > ol"), depth + 1);
+      }
+    })(nav?.querySelector("ol"), 0);
+  }
+  if (!toc.length) {
+    const ncxItem = manifest.get(spineEl?.getAttribute("toc")) || [...manifest.values()].find((m) => /ncx/.test(m.type));
+    const ncx = ncxItem && parseXml(await zip.text(ncxItem.href) || "<x/>");
+    (function walk(parent, depth) {
+      for (const np of parent ? [...parent.children].filter((c) => c.localName === "navPoint") : []) {
+        const src = np.getElementsByTagNameNS("*", "content")[0]?.getAttribute("src");
+        if (src) toc.push({ depth, title: np.getElementsByTagNameNS("*", "text")[0]?.textContent.trim() || "", file: resolvePath(ncxItem.href, src) });
+        walk(np, depth + 1);
+      }
+    })(ncx?.getElementsByTagNameNS("*", "navMap")[0], 0);
+  }
+  const pages = [], firstPage = new Map();
+  for (const [k, item] of spine.entries()) {
+    if (k % 5 === 0) say(`Reading section ${k + 1} of ${spine.length}…`);
+    const src = await zip.text(item.href);
+    if (!src) continue;
+    let doc = parseXml(src, "application/xhtml+xml");
+    if (doc.querySelector("parsererror")) doc = parseXml(src, "text/html");
+    const text = domText(doc.body || doc.documentElement);
+    firstPage.set(item.href, pages.length);
+    for (const piece of chunk(text, 150000)) pages.push({ label: String(pages.length + 1), text: piece });
+  }
+  const outline = toc.filter((t) => firstPage.has(t.file) && t.title).map((t) => ({ depth: t.depth, title: t.title, page: firstPage.get(t.file) }));
+  return { title: md("title"), author: md("creator"), pages, outline };
+}
+function chunk(text, max) {
+  if (text.length <= max) return text ? [text] : [];
+  const out = [];
+  let rest = text;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max);
+    if (cut < max / 2) cut = rest.lastIndexOf(" ", max);
+    if (cut < 1) cut = max;
+    out.push(rest.slice(0, cut)); rest = rest.slice(cut).trimStart();
+  }
+  if (rest) out.push(rest);
   return out;
 }
-// The browser reads the PDF itself and sends only its text, in small batches (hosting limits request size).
-async function uploadPdf(f, say) {
-  say(`Opening “${f.name}”…`);
-  const pdfjs = await import("/vendor/pdf.min.mjs");
-  pdfjs.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.mjs";
-  const buf = await f.arrayBuffer();
-  const digest = hex(await crypto.subtle.digest("SHA-256", buf));
-  let pdf;
-  try { pdf = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise; }
-  catch (e) { throw new Error(e.name === "PasswordException" ? "this PDF is password-protected" : `could not read this PDF (${e.message || e.name})`); }
-  const info = (await pdf.getMetadata().catch(() => null))?.info || {};
-  const start = await post("/api/ingest/start", { digest, filename: f.name, n_pages: pdf.numPages, title: info.Title || "", author: info.Author || "" });
-  if (start.duplicate) return start;
-  const labels = (await pdf.getPageLabels().catch(() => null)) || [];
-  let batch = [], first = 0, chars = 0;
-  const flush = async () => { if (batch.length) { await post(`/api/ingest/${start.id}/pages`, { first, pages: batch }); first += batch.length; batch = []; chars = 0; } };
-  for (let n = 1; n <= pdf.numPages; n++) {
-    say(`Reading page ${n} of ${pdf.numPages}…`);
-    const page = await pdf.getPage(n);
-    const text = await pageText(page);
-    page.cleanup();
-    batch.push({ label: labels[n - 1] || String(n), text });
-    chars += text.length;
-    if (chars > 700000 || batch.length >= 150) await flush();
-  }
-  await flush();
-  say("Finding the chapters…");
-  const outline = await flatOutline(pdf);
-  await post(`/api/ingest/${start.id}/finish`, { outline });
-  pdf.destroy();
-  return { id: start.id, duplicate: false };
-}
-async function uploadFile(f) {
-  const msg = $("#upmsg");
-  const say = (t) => { msg.textContent = t; msg.className = "sub"; };
-  try {
-    let r;
-    if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") r = await uploadPdf(f, say);
-    else {
-      say(`Reading “${f.name}” and finding its chapters…`);
-      const fd = new FormData(); fd.append("file", f);
-      r = await api("/api/books/upload", { method: "POST", body: fd });
-    }
-    if (r.duplicate) toast("This book is already in your library");
-    location.hash = `#/book/${r.id}`;
-  } catch (e) { msg.textContent = e.message; msg.className = "err"; }
-}
-async function lookup(e) {
-  e.preventDefault();
-  const fd = new FormData(e.target), box = $("#results");
-  box.innerHTML = `<p class="sub">Searching Project Gutenberg and Open Library…</p>`;
-  try {
-    const r = await api(`/api/lookup?title=${encodeURIComponent(fd.get("title"))}&author=${encodeURIComponent(fd.get("author"))}`);
-    window._results = r.results;
-    box.innerHTML = (r.results.length ? r.results.map((x, i) => `<div class="result"><div><b>${esc(x.title)}</b><div class="m sub" style="margin:0">${esc(x.author)}${x.year ? ", " + x.year : ""} —
-        ${x.full_text ? "full text available (Project Gutenberg, public domain)" : "metadata only (Open Library): no book text, answers come from general knowledge"}</div></div>
-        <button class="btn ${x.full_text ? "primary" : ""}" data-pick="${i}">${x.full_text ? "Import full text" : "Add metadata only"}</button></div>`).join("")
-      : `<p class="sub">No matches. If you own the book, upload its PDF instead.</p>`)
-      + (r.errors.length ? `<p class="err">${esc(r.errors.join("; "))}</p>` : "");
-    box.querySelectorAll("[data-pick]").forEach((b) => b.onclick = async () => {
-      b.disabled = true; b.textContent = "Adding…";
-      try { const res = await api("/api/books/from-title", { json: window._results[+b.dataset.pick] }); location.hash = `#/book/${res.id}`; }
-      catch (err) { toast(err.message); b.disabled = false; b.textContent = "Try again"; }
-    });
-  } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+
+// ---- plain text
+function readText(buf) {
+  const text = new TextDecoder().decode(buf).replace(/\r\n?/g, "\n");
+  return { pages: chunk(text, 4000).map((t, i) => ({ label: String(i + 1), text: t })), outline: [] };
 }
 
-// ------------------------------------------------------------------ overview + dashboard
-function jobHtml(b) {
-  if (isRunning(b)) {
-    const pct = job.total ? Math.round(100 * job.done / job.total) : 3;
-    return `<div class="panel job" id="jobbar"><span class="dot running"></span><div style="flex:1"><b>${esc(job.msg)}</b>
-      <div class="bar" style="margin-top:6px"><i style="width:${Math.max(pct, 3)}%"></i></div>
-      <div class="sub" style="margin:6px 0 0">Keep this tab open until it finishes. Finished chapters are saved as they complete.</div></div><span class="sub" style="margin:0">${job.done}/${job.total}</span></div>`;
+// ================================================================== book text -> sentences
+const ABBR = /\b(Mr|Mrs|Ms|Dr|St|Prof|Jr|Sr|vs|etc|e\.g|i\.e|cf|No|Fig|pp?|vol|ch|Inc|Ltd|Co|Mt|Gen|Col|Lt|Sgt|U\.S|a\.m|p\.m|[A-Z])\.$/;
+const ENDS = /[.!?…:;"”’)\]]$/;
+
+// Split page text into paragraphs and headings. PDF text has a line break at the end of every line,
+// so a short line without end punctuation, between complete sentences, is taken as a heading.
+function blocks(text) {
+  const lines = text.split("\n"), out = [];
+  const lens = lines.map((l) => l.trim().length).filter((n) => n > 20).sort((a, b) => a - b);
+  const typical = lens.length >= 5 ? lens[Math.floor(lens.length / 2)] : Infinity;   // usual line width on this page
+  let cur = [], head = false;   // head: the last block was a heading (a wrapped heading continues it)
+  const flush = () => { if (cur.length) { out.push(cur.join(" ")); head = false; } cur = []; };
+  for (let k = 0; k < lines.length; k++) {
+    const l = lines[k].trim();
+    if (!l) { flush(); head = false; continue; }
+    const next = (lines[k + 1] || "").trim();
+    if (head && !cur.length && l.length <= 40 && !/[.!?,;:]$/.test(l) && !/^[a-z]/.test(l) && next && !/^[a-z]/.test(next)
+        && (out[out.length - 1] + " " + l).length <= 90) { out[out.length - 1] += " " + l; continue; }
+    const heading = l.length <= Math.min(70, typical * 0.6) && l.split(/\s+/).length <= 10 && !/[.!?,;:"”’]$/.test(l) && !/^[a-z]/.test(l)
+      && (!cur.length || ENDS.test(cur[cur.length - 1])) && (!next || /^[A-Z0-9“"‘'(]/.test(next));
+    if (heading) { flush(); out.push(l); head = true; continue; }
+    cur.push(l); head = false;
   }
-  const n = jobNotes[b.id];
-  return n ? `<div class="notice">${esc(n)}</div>` : "";
+  flush();
+  return out;
 }
-const jobBar = jobHtml;
-function paintJob() {
-  const el = $("#jobbar");
-  if (!el || !job || !current.book || current.book.id !== job.bookId) return;
-  el.outerHTML = jobHtml(current.book);
+function splitLong(s, max = 200) {
+  if (s.length <= max) return [s];
+  const mid = s.length / 2, re = /[;:—–]\s*|,\s+|\s+/g;
+  let best = -1, score = Infinity, m;
+  while ((m = re.exec(s))) {
+    const at = m.index + m[0].length;
+    if (at < 40 || s.length - at < 40) continue;
+    const strong = /[;:—–]/.test(m[0]) ? 0.4 : /,/.test(m[0]) ? 0.6 : 1;   // prefer clause breaks
+    const sc = Math.abs(at - mid) * strong;
+    if (sc < score) { score = sc; best = at; }
+  }
+  if (best < 0) return [s];
+  return [...splitLong(s.slice(0, best).trim(), max), ...splitLong(s.slice(best).trim(), max)];
 }
-// Vercel cannot keep background work alive, so this tab asks for one chapter at a time and shows progress.
-async function runAnalysis({ chapterId = null, force = false, overview = true, overviewOnly = false } = {}) {
-  const b = current.book;
-  if (job) return toast("An analysis is already running in this tab");
-  const ids = overviewOnly ? [] : chapterId ? [chapterId]
-    : b.chapters.filter((c) => ["pending", "error", "running"].includes(c.status)).map((c) => c.id);
-  job = { bookId: b.id, done: 0, total: ids.length + (overview || overviewOnly ? 1 : 0), msg: "Starting…" };
-  delete jobNotes[b.id];
-  const errors = [];
-  route();
-  try {
-    for (const id of ids) {
-      const title = b.chapters.find((c) => c.id === id)?.title || "chapter";
-      job.msg = `Analysing: ${title}`; paintJob();
-      try {
-        const r = await post(`/api/books/${b.id}/step`, { chapter_id: id, force }, 2);
-        if (r.error) errors.push(`${title}: ${r.error}`);
-      } catch (e) {
-        if (/API key|AI model/i.test(e.message)) throw e;
-        errors.push(`${title}: ${e.message}`);
+const segmenter = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter("en", { granularity: "sentence" }) : null;
+function sentencesOf(block) {
+  let parts = segmenter ? [...segmenter.segment(block)].map((x) => x.segment.trim()) : block.match(/[^.!?…]+(?:[.!?…]+["”’)\]]*|$)/g) || [block];
+  parts = parts.filter(Boolean);
+  const out = [];
+  for (const p of parts) {
+    const last = out[out.length - 1];
+    if (last && (ABBR.test(last) || p.length < 3 || /^[a-z]/.test(p))) out[out.length - 1] = `${last} ${p}`;
+    else out.push(p);
+  }
+  return out.flatMap((s) => splitLong(s));
+}
+function tidy(t) {
+  return t.replace(/([a-z]{3}|[.,;:!?”’"])\d{1,3}(?=\s|$)/g, "$1")   // footnote numbers glued to words
+    .replace(/\s+/g, " ").trim();
+}
+function buildSentences(book) {
+  let chapters = (book.chapters || []).filter((c) => c.first < book.pages.length);
+  if (!chapters.length || chapters[0].first > 0) chapters = [{ title: book.title, first: 0, matter: !!chapters.length }, ...chapters];
+  const sents = [], starts = [];
+  chapters.forEach((ch, k) => {
+    starts.push(sents.length);
+    const end = k + 1 < chapters.length ? chapters[k + 1].first : book.pages.length;
+    for (let p = ch.first; p < end; p++) {
+      // PDF text has no real paragraph gaps (older uploads have a blank line after every line)
+      const text = book.kind === "pdf" ? (book.pages[p] || "").replace(/\n\s*\n/g, "\n") : book.pages[p] || "";
+      for (const b of blocks(text)) for (const s of sentencesOf(tidy(b))) if (/\w/.test(s)) sents.push({ t: s, c: k });
+    }
+  });
+  return { sents, chapters, starts };
+}
+
+// ================================================================== voices
+const NATURAL = [["af_heart", "Heart"], ["af_bella", "Bella"], ["am_michael", "Michael"], ["bf_emma", "Emma"], ["bm_george", "George"]];
+const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+const words = (s) => s.split(/\s+/).length;
+
+// The device's built-in voices (Web Speech API): instant, free, offline on most devices.
+class SystemEngine {
+  constructor() { this.voice = null; this.pick(); if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => this.pick(); }
+  get available() { return "speechSynthesis" in window; }
+  pick() {
+    if (!this.available) return;
+    const lang = (navigator.language || "en").slice(0, 2);
+    const score = (v) => (v.lang.startsWith("en") ? 5 : 0) + (v.lang.startsWith(lang) ? 1 : 0)
+      + (/natural|neural|online/i.test(v.name) ? 4 : 0) + (/premium|enhanced|siri/i.test(v.name) ? 3 : 0) + (/google/i.test(v.name) ? 2 : 0) + (v.localService ? 0 : 1);
+    this.voice = speechSynthesis.getVoices().sort((a, b) => score(b) - score(a))[0] || null;
+  }
+  speak(i, sents, rate) {
+    return new Promise((resolve, reject) => {
+      if (!this.available) return reject(new Error("This browser has no built-in voices. Choose a natural voice."));
+      if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(sents[i].t);
+      this.u = u;   // keep a reference: Chrome drops the end event of garbage-collected utterances
+      if (this.voice) { u.voice = this.voice; u.lang = this.voice.lang; }
+      u.rate = rate;
+      let done = false, started = false;
+      const t0 = Date.now();
+      u.onstart = () => { started = true; };
+      const finish = (ok, err) => { if (done) return; done = true; clearInterval(this.watch); ok ? resolve() : reject(err); };
+      u.onend = () => finish(true);
+      u.onerror = (e) => finish(false, Object.assign(new Error(e.error), { cancelled: /interrupted|canceled/.test(e.error) }));
+      // some browsers never fire 'end': stop waiting once nothing is speaking any more
+      this.watch = setInterval(() => {
+        if ((started || Date.now() - t0 > 6000) && !speechSynthesis.speaking && !speechSynthesis.pending) finish(true);
+      }, 500);
+      speechSynthesis.speak(u);
+    });
+  }
+  stop() { clearInterval(this.watch); if (this.available) speechSynthesis.cancel(); }
+}
+
+// Natural voice: Kokoro running in a worker. Each sentence becomes its own short audio clip, so the
+// text on screen changes exactly when the voice moves on. The next few sentences are made ahead.
+class NaturalEngine {
+  constructor(onStatus) {
+    this.onStatus = onStatus; this.voice = store.get("voice", "af_heart"); this.cache = new Map(); this.ready = false;
+    this.audio = new Audio(); this.audio.preservesPitch = true;
+    this.worker = new Worker("/tts-worker.js", { type: "module" });
+    this.worker.onmessage = (e) => this.message(e.data);
+    this.worker.onerror = (e) => this.fail(new Error(e.message || "The natural voice could not start."));
+  }
+  get canPause() { return true; }
+  message(m) {
+    if (m.type === "progress") this.onStatus(`Loading the natural voice, ${Math.round(m.value * 100)}% (one-time download)`);
+    else if (m.type === "ready") { this.ready = true; this.onStatus(""); }
+    else if (m.type === "audio") {
+      const i = +m.id, url = URL.createObjectURL(m.blob), c = this.cache.get(i);
+      if (c && !c.url) { c.url = url; c.resolve(url); } else if (!c) this.cache.set(i, { url, p: Promise.resolve(url) }); else URL.revokeObjectURL(url);
+    } else if (m.type === "error") {
+      if (m.id == null) return this.fail(new Error(m.message));
+      const c = this.cache.get(+m.id); if (c && !c.url) c.reject(new Error(m.message));
+    }
+  }
+  fail(err) { for (const c of this.cache.values()) if (!c.url) c.reject(err); this.failed = err; this.onStatus(""); }
+  request(i, sents) {
+    if (i >= sents.length || this.cache.has(i)) return;
+    const c = {}; c.p = new Promise((res, rej) => { c.resolve = res; c.reject = rej; }); c.p.catch(() => {});
+    this.cache.set(i, c);
+    this.worker.postMessage({ type: "say", id: String(i), text: sents[i].t, voice: this.voice });
+  }
+  async speak(i, sents, rate) {
+    if (this.failed) throw this.failed;
+    if (!this.ready) this.onStatus("Loading the natural voice…");
+    for (let k = i; k < i + 4; k++) this.request(k, sents);
+    for (const [k, c] of this.cache) if ((k < i - 1 || k > i + 8) && c.url) { URL.revokeObjectURL(c.url); this.cache.delete(k); }
+    const url = await this.cache.get(i).p;
+    const a = this.audio, token = (this.token = Symbol());
+    a.src = url; a.playbackRate = rate;
+    await new Promise((resolve, reject) => {
+      this.cancel = () => reject(Object.assign(new Error("stopped"), { cancelled: true }));
+      a.onended = () => resolve();
+      a.onerror = () => reject(new Error("audio error"));
+      a.play().catch(reject);
+    });
+    if (token !== this.token) throw Object.assign(new Error("stopped"), { cancelled: true });
+  }
+  setRate(r) { this.audio.playbackRate = r; }
+  pause() { this.audio.pause(); }
+  resume() { return this.audio.play(); }
+  stop() {
+    this.token = null; this.audio.pause(); this.cancel?.(); this.cancel = null;
+    this.worker.postMessage({ type: "clear" });
+    for (const [k, c] of this.cache) if (!c.url) { c.reject(Object.assign(new Error("stopped"), { cancelled: true })); this.cache.delete(k); }
+  }
+  setVoice(v) { this.voice = v; store.set("voice", v); this.stop(); for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); this.cache.clear(); }
+  unlock() { this.audio.src = SILENCE; this.audio.play().catch(() => {}); }   // iOS: start audio inside the tap
+  destroy() { this.stop(); this.worker.terminate(); for (const c of this.cache.values()) if (c.url) URL.revokeObjectURL(c.url); }
+}
+const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+
+// ================================================================== player
+const ICON = {
+  play: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>`,
+  pause: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z" fill="currentColor"/></svg>`,
+};
+const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
+
+async function openReader(id) {
+  document.body.className = "read-page";
+  app.innerHTML = `<main class="reader"><p class="loading">Opening…</p></main>`;
+  let book;
+  try { book = await api(`/api/books/${id}`); }
+  catch (e) { app.innerHTML = `<main class="lib"><p class="msg err">${esc(e.message)}</p><a class="add" href="#/">Back to your books</a></main>`; return; }
+  if (!location.hash.startsWith(`#/read/${id}`)) return;
+  player = new Player(book);
+}
+
+class Player {
+  constructor(book) {
+    this.book = book;
+    Object.assign(this, buildSentences(book));
+    this.n = this.sents.length;
+    this.after = new Array(this.n + 1).fill(0);   // words from sentence i to the end
+    for (let k = this.n - 1; k >= 0; k--) this.after[k] = this.after[k + 1] + words(this.sents[k].t);
+    this.rate = store.get("rate", 1);
+    this.engineName = store.get("engine", mobile ? "system" : "natural");
+    this.playing = false; this.run = 0; this.lastSave = 0;
+    this.i = this.startAt();
+    document.title = book.title;
+    this.render();
+    this.show(this.i, false);
+    this.bind();
+    this.media();
+  }
+  startAt() {
+    const local = store.get(`pos:${this.book.id}`), server = this.book.position;
+    let i = null;
+    if (local && (!server || local.t / 1000 >= server.updated - 1)) i = local.i;
+    else if (server) i = server.sentence;
+    if (i == null) {   // first time: skip the cover, contents and other front matter
+      const k = this.chapters.findIndex((c) => !c.matter && !/front matter/i.test(c.title));
+      i = k > 0 ? this.starts[k] : 0;
+    }
+    return Math.min(Math.max(0, i), Math.max(0, this.n - 1));
+  }
+  render() {
+    app.innerHTML = `<main class="reader" id="reader">
+      <a class="back ui" href="#/" aria-label="Your books">←</a>
+      <p class="chap ui" id="chap"></p>
+      <div class="stage" id="stage"><p class="now" id="now" aria-live="polite"></p><p class="next" id="next" aria-hidden="true"></p></div>
+      <div class="controls ui" id="controls">
+        <input class="seek" id="seek" type="range" min="0" max="${Math.max(0, this.n - 1)}" step="1" aria-label="Position in the book">
+        <div class="row">
+          <span class="meta" id="pct"></span>
+          <button class="txt" id="speed" aria-label="Playback speed"></button>
+          <button class="play" id="play" aria-label="Play">${ICON.play}</button>
+          <button class="txt" id="voice" aria-haspopup="true" aria-label="Voice"></button>
+          <span class="meta right" id="left"></span>
+        </div>
+        <p class="status" id="status" role="status"></p>
+      </div>
+      <div class="menu" id="menu" hidden></div>
+    </main>`;
+    this.el = { reader: $("#reader"), now: $("#now"), next: $("#next"), chap: $("#chap"), seek: $("#seek"), pct: $("#pct"), left: $("#left"),
+      play: $("#play"), speed: $("#speed"), voice: $("#voice"), status: $("#status"), menu: $("#menu"), stage: $("#stage") };
+    this.el.speed.textContent = `${this.rate}×`;
+    this.labelVoice();
+    if (!this.n) this.el.now.textContent = "This book has no readable text.";
+  }
+  labelVoice() {
+    const v = store.get("voice", "af_heart");
+    this.el.voice.textContent = this.engineName === "natural" ? (NATURAL.find((x) => x[0] === v) || NATURAL[0])[1] : "Device";
+  }
+  status(t) { if (this.el) this.el.status.textContent = t || ""; }
+  show(i, animate = true) {
+    const s = this.sents[i];
+    if (!s) return;
+    const { now, next, chap, seek, pct, left } = this.el;
+    now.textContent = s.t;
+    next.textContent = this.sents[i + 1] && this.sents[i + 1].c === s.c ? this.sents[i + 1].t : "";
+    if (animate) { now.classList.remove("in"); next.classList.remove("in"); void now.offsetWidth; now.classList.add("in"); next.classList.add("in"); }
+    chap.textContent = this.chapters[s.c]?.title || "";
+    seek.value = i;
+    seek.style.setProperty("--p", `${this.n > 1 ? (100 * i) / (this.n - 1) : 0}%`);
+    pct.textContent = `${Math.floor((100 * i) / Math.max(1, this.n))}%`;
+    left.textContent = `${hours(this.after[i], this.rate)} left`;
+  }
+  engine() {
+    if (this.engineName === "natural") {
+      if (!this.natural) this.natural = new NaturalEngine((t) => this.status(t));
+      return this.natural;
+    }
+    return (this.system ||= new SystemEngine());
+  }
+  async loop() {
+    const run = ++this.run, eng = this.engine();
+    while (this.playing && run === this.run && this.i < this.n) {
+      this.show(this.i);
+      this.save();
+      try { await eng.speak(this.i, this.sents, this.rate); }
+      catch (e) {
+        if (run !== this.run || e.cancelled) return;
+        if (eng === this.natural) {    // the natural voice could not load: carry on with the device voice
+          this.natural.destroy(); this.natural = null;
+          this.engineName = "system"; this.labelVoice();
+          this.status("The natural voice couldn't load here, so the device voice is reading.");
+          return this.loop();
+        }
+        this.status(e.message); this.setPlaying(false); return;
       }
-      job.done++;
+      if (run !== this.run) return;
+      if (this.el.status.textContent.startsWith("Loading")) this.status("");
+      this.i++;
     }
-    if (overview || overviewOnly) {
-      job.msg = "Writing the book overview"; paintJob();
-      try { await post(`/api/books/${b.id}/overview`, {}, 2); } catch (e) { errors.push(`overview: ${e.message}`); }
-      job.done++;
-    }
-    jobNotes[b.id] = errors.length ? "Finished with errors: " + errors.join(" | ").slice(0, 700) + " Press the button again to retry only the failed parts." : "";
-  } catch (e) { jobNotes[b.id] = `Stopped: ${e.message}`; toast(e.message); }
-  job = null;
-  if (!jobNotes[b.id]) delete jobNotes[b.id];
-  route();
-}
-function viewOverview() {
-  const b = current.book, ov = b.overview, s = b.stats;
-  const pending = b.chapters.filter((c) => c.status === "pending" || c.status === "error").length;
-  let actions = "";
-  if (b.full_text && !isRunning(b)) {
-    actions = pending ? `<button class="btn primary" id="all">Analyse ${pending === s.chapters_total ? "the whole book" : `the remaining ${pending} chapters`}</button>`
-      : `<button class="btn" id="ovr">${ov ? "Rewrite the overview" : "Write the overview"}</button>`;
-  } else if (!b.full_text && !isRunning(b)) actions = `<button class="btn primary" id="ovr">${ov ? "Rewrite" : "Write"} the general overview</button>`;
-  const meta = b.meta || {};
-  main.innerHTML = `<div class="col">
-    <h1>${esc(b.title)}</h1><p class="sub">${esc(b.author)}${b.full_text ? ` ${b.author ? "— " : ""}${meta.pages || "?"} ${b.source === "pdf" ? "pages" : "locations"}, ${b.chapters.length} sections found by ${esc(meta.chapter_method || "headings")}` : ""}${meta.origin ? ", " + esc(meta.origin) : ""}</p>
-    ${b.full_text ? "" : `<div class="notice"><b>No full text.</b> This book was added from public catalogue data only. Nothing here is drawn from its pages, and the AI may be wrong about it. Upload the PDF to get a real chapter-by-chapter breakdown.</div>`}
-    ${jobBar(b)}<div class="row" style="margin-bottom:8px">${actions}</div>
-    ${b.full_text && !isRunning(b) && pending ? `<p class="sub">Each chapter is sent to the model once and cached. Front matter, contents and index pages are skipped.</p>` : ""}
-    ${ov ? overviewHtml(ov, b) : b.full_text ? `<p class="sub" style="margin-top:18px">The overview is written after the chapters are analysed. You can also open any chapter from the side panel and analyse just that one.</p>` : ""}
-    ${b.full_text ? progressHtml(s) : ""}</div>`;
-  $("#all") && ($("#all").onclick = () => runAnalysis());
-  $("#ovr") && ($("#ovr").onclick = () => runAnalysis({ overviewOnly: true }));
-}
-function overviewHtml(ov, b) {
-  const list = (a, f) => (a || []).length ? `<ul class="items">${a.map(f).join("")}</ul>` : "";
-  return `${ov.metadata_only ? `<p class="sub">How well the AI knows this book, by its own estimate: <b>${esc(ov.familiarity)}</b>. ${esc(ov.caveats || "")}</p>` : ""}
-    ${ov.based_on ? `<p class="sub">Based on ${esc(ov.based_on)}.</p>` : ""}
-    <h2>Central thesis</h2><div class="thesis">${inline(ov.central_thesis)}</div>
-    <h2>The book in brief</h2><div class="prose">${paras(ov.overview)}</div>
-    ${(ov.big_ideas || []).length ? `<h2>Big ideas</h2>${list(ov.big_ideas, (i) => `<li><div class="h">${inline(i.idea)}</div><div class="b">${inline(i.explanation)}</div>${(i.chapters || []).length ? `<div class="kind">${esc(i.chapters.join("; "))}</div>` : ""}</li>`)}` : ""}
-    ${(ov.structure || []).length ? `<h2>How the argument unfolds</h2>${list(ov.structure, (x) => `<li><div class="h">${esc(x.chapter)}</div><div class="b">${inline(x.role)}</div></li>`)}` : ""}
-    ${(ov.practical_applications || []).length ? `<h2>Putting it to use</h2><div class="prose"><ul>${ov.practical_applications.map((x) => `<li>${inline(x)}</li>`).join("")}</ul></div>` : ""}
-    ${ov.ai_interpretation ? `<h2>The AI's assessment</h2><div class="interp-block prose"><span class="tag interp">Interpretation</span>${paras(ov.ai_interpretation)}</div>` : ""}`;
-}
-function progressHtml(s) {
-  const acc = s.answered ? Math.round(100 * s.correct / s.answered) + "%" : "–";
-  return `<h2>Your progress</h2><div class="stats">
-    <div class="stat"><b>${s.chapters_done}/${s.chapters_total}</b><span>chapters analysed</span></div>
-    <div class="stat"><b>${s.cards_due}</b><span>flashcards due of ${s.cards_total}</span></div>
-    <div class="stat"><b>${acc}</b><span>quiz accuracy (${s.answered} answers)</span></div>
-    <div class="stat"><b>${s.asked}</b><span>questions asked</span></div></div>
-    ${s.mastery.some((m) => m.attempts) ? `<h3>Understanding by chapter</h3>${s.mastery.map((m) => `<div class="mrow"><span class="n">${esc(m.title)}</span>
-      <span class="bar"><i style="width:${Math.round(100 * (m.p_known || 0))}%"></i></span><span class="sub" style="margin:0;width:110px">${m.attempts ? `${Math.round(100 * m.p_known)}% (${m.correct}/${m.attempts})` : "not tested"}</span></div>`).join("")}` : `<p class="sub">Take a quiz to see how well you know each chapter.</p>`}`;
-}
-
-// ------------------------------------------------------------------ chapter
-const TABS = [["brief", "In brief"], ["explain", "Full explanation"], ["concepts", "Concepts"], ["arguments", "Arguments"], ["evidence", "Evidence & examples"],
-  ["details", "Critical details"], ["apply", "Applications"], ["takeaways", "Takeaways"], ["source", "Source text"]];
-async function viewChapter(cid) {
-  const ch = await api(`/api/chapters/${cid}?text=true`), b = current.book;
-  const meta = b.chapters.find((c) => c.id === cid) || {};
-  const range = meta.from ? `${b.ref_kind === "loc" ? "loc" : "pages"} ${meta.from}${meta.to !== meta.from ? "–" + meta.to : ""}` : "";
-  const a = ch.analysis;
-  let head = `<h1>${esc(ch.title)}</h1><p class="sub">${esc(range)}${range ? ", " : ""}${ch.n_words.toLocaleString()} words</p>`;
-  if (isRunning(b)) head += jobHtml(b);
-  if (!a) {
-    const why = ch.status === "skipped" ? `<p class="sub">This section looks like front or back matter, or is very short, so it was skipped to save tokens. You can still analyse it.</p>`
-      : ch.status === "error" ? `<p class="err">Last attempt failed: ${esc(ch.error)}</p>` : "";
-    main.innerHTML = `<div class="col">${head}${why}${!isRunning(b) ? `<button class="btn primary" id="go">Analyse this chapter</button>` : ""}
-      <h2>Source text</h2>${sourceHtml(ch, b)}</div>`;
-    $("#go") && ($("#go").onclick = () => runAnalysis({ chapterId: cid, force: true, overview: false }));
-    return;
+    if (this.i >= this.n) { this.i = this.n - 1; this.setPlaying(false); this.el.next.textContent = ""; this.status("The end."); this.save(true); }
   }
-  main.innerHTML = `<div class="col">${head}<div class="thesis">${inline(a.thesis)}</div>${KEY}
-    <div class="tabs" role="tablist">${TABS.map(([k, l], i) => `<button role="tab" aria-selected="${i === 0}" data-tab="${k}">${l}</button>`).join("")}</div>
-    <div id="pane"></div>
-    <div class="row" style="margin-top:26px"><a class="btn" href="#/book/${b.id}/quiz?ch=${cid}">Quiz me on this chapter</a>
-      <a class="btn" href="#/book/${b.id}/cards?ch=${cid}">Flashcards for this chapter</a><a class="btn" href="#/book/${b.id}/ask?ch=${cid}">Ask about this chapter</a>
-      <button class="btn" id="redo">Re-analyse</button></div></div>`;
-  const show = (k) => {
-    main.querySelectorAll("[data-tab]").forEach((t) => t.setAttribute("aria-selected", t.dataset.tab === k));
-    $("#pane").innerHTML = chapterPane(k, a, ch, b);
-  };
-  main.querySelectorAll("[data-tab]").forEach((t) => t.onclick = () => show(t.dataset.tab));
-  $("#redo").onclick = () => confirm("Send this chapter to the model again? Its flashcards and quiz questions will be replaced.") && runAnalysis({ chapterId: cid, force: true, overview: false });
-  show("brief");
-}
-function chapterPane(k, a, ch, b) {
-  const L = (arr, f, empty) => arr.length ? `<ul class="items">${arr.map(f).join("")}</ul>` : `<p class="sub">${empty}</p>`;
-  switch (k) {
-    case "brief": {
-      const S = (h, body) => body ? `<h2>${h}</h2>${body}` : "";
-      const pts = (a.takeaways || []).length ? `<ol class="brief">${a.takeaways.map((t) => `<li>${inline(t)}</li>`).join("")}</ol>` : "";
-      const terms = (a.concepts || []).length ? `<ul class="items">${a.concepts.map((c) => `<li><div class="h">${esc(c.term)}${ref(c.ref)}</div><div class="b">${inline(c.definition)}</div></li>`).join("")}</ul>` : "";
-      const ex = (a.evidence || []).length ? `<ul class="items">${a.evidence.slice(0, 3).map((x) => `<li><div class="kind">${esc(x.kind)}</div><div class="b">${inline(x.description)}${ref(x.ref)}</div></li>`).join("")}</ul>` : "";
-      const care = (a.details || []).length ? `<ul class="items">${a.details.map((d) => `<li><div class="b">${inline(d)}</div></li>`).join("")}</ul>` : "";
-      const use = (a.applications || []).length ? `<ul class="items">${a.applications.map((x) => `<li><div class="b">${basisTag(/interp/i.test(x.basis) ? "interp" : "book")} ${inline(x.action)}</div></li>`).join("")}</ul>` : "";
-      return `<p class="sub">The whole chapter on one screen. Open the other tabs for the full detail.</p>${S("What to remember", pts)}${S("Key terms", terms)}${S("Best examples", ex)}${S("Don't miss", care)}${S("How to use it", use)}`;
-    }
-    case "explain": return `<div class="prose">${paras(a.explanation)}</div>${a.ai_interpretation ? `<h2>The AI's interpretation</h2><div class="interp-block prose"><span class="tag interp">Interpretation</span>${paras(a.ai_interpretation)}</div>` : ""}`;
-    case "concepts": return L(a.concepts, (c) => `<li><div class="h">${esc(c.term)}${ref(c.ref)}</div><div class="b">${inline(c.definition)}</div></li>`, "No defined concepts in this chapter.");
-    case "arguments": return L(a.arguments, (x) => `<li><div class="h">${basisTag(x.basis)} ${inline(x.claim)}${ref(x.ref)}</div><div class="b">${inline(x.reasoning)}</div></li>`, "No arguments found.");
-    case "evidence": return L(a.evidence, (x) => `<li><div class="kind">${esc(x.kind)}</div><div class="b">${inline(x.description)}${ref(x.ref)}</div>${x.supports ? `<div class="kind">Supports: ${esc(x.supports)}</div>` : ""}</li>`, "No examples or evidence in this chapter.");
-    case "details": return L(a.details, (d) => `<li><div class="b">${inline(d)}</div></li>`, "No further details.");
-    case "apply": return L(a.applications, (x) => `<li><div class="b">${basisTag(/interp/i.test(x.basis) ? "interp" : "book")} ${inline(x.action)}</div></li>`, "No practical applications.");
-    case "takeaways": return L(a.takeaways, (t) => `<li><div class="b">${inline(t)}</div></li>`, "No takeaways.");
-    case "source": return sourceHtml(ch, b);
+  setPlaying(on) {
+    this.playing = on;
+    this.el.play.innerHTML = on ? ICON.pause : ICON.play;
+    this.el.play.setAttribute("aria-label", on ? "Pause" : "Play");
+    this.el.reader.classList.toggle("playing", on);
+    if (!on) { clearTimeout(this.idleT); this.idle(false); }   // controls come back whenever reading stops
+    else this.wakeUi();
+    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = on ? "playing" : "paused";
+    this.wake();
+  }
+  toggle() { this.playing ? this.pause() : this.play(); }
+  play() {
+    if (!this.n) return;
+    if (this.el.status.textContent === "The end.") { this.status(""); if (this.i >= this.n - 1) this.i = 0; }
+    const eng = this.engine();
+    this.setPlaying(true);
+    if (this.paused && eng === this.paused) { this.paused = null; eng.resume().catch(() => this.loop()); return; }
+    this.paused = null;
+    if (eng.unlock) eng.unlock();
+    this.loop();
+  }
+  pause() {
+    const eng = this.engine();
+    this.setPlaying(false);
+    if (eng.canPause && eng.audio && !eng.audio.paused && eng.audio.src !== SILENCE) { eng.pause(); this.paused = eng; }
+    else { this.run++; eng.stop(); }
+    this.save(true);
+  }
+  seek(i, keepPlaying = this.playing) {
+    this.i = Math.min(Math.max(0, i), this.n - 1);
+    this.paused = null; this.run++;
+    this.natural?.stop(); this.system?.stop();
+    this.status("");
+    this.show(this.i);
+    this.save(true);
+    if (keepPlaying) { this.playing = true; this.loop(); } else this.setPlaying(false);
+  }
+  chapter(dir) {
+    const c = this.sents[this.i]?.c ?? 0;
+    const target = dir < 0 && this.i > this.starts[c] + 1 ? c : c + dir;
+    if (target >= 0 && target < this.starts.length) this.seek(this.starts[target]);
+  }
+  speed() {
+    this.rate = SPEEDS[(SPEEDS.indexOf(this.rate) + 1) % SPEEDS.length] || 1;
+    store.set("rate", this.rate);
+    this.el.speed.textContent = `${this.rate}×`;
+    this.natural?.setRate(this.rate);
+    this.show(this.i, false);
+  }
+  menu() {
+    const m = this.el.menu;
+    if (!m.hidden) { m.hidden = true; return; }
+    const v = store.get("voice", "af_heart");
+    m.innerHTML = `<p class="mh">Natural voices</p>${NATURAL.map(([id, name]) => `<button data-v="${id}" class="${this.engineName === "natural" && v === id ? "on" : ""}">${name}</button>`).join("")}
+      <p class="mh">On this device</p><button data-v="system" class="${this.engineName === "system" ? "on" : ""}">Device voice</button>`;
+    m.hidden = false;
+  }
+  chooseVoice(v) {
+    this.el.menu.hidden = true;
+    const was = this.playing;
+    this.run++; this.paused = null; this.natural?.stop(); this.system?.stop();
+    if (v === "system") this.engineName = "system";
+    else { this.engineName = "natural"; this.engine().setVoice(v); }
+    store.set("engine", this.engineName);
+    this.labelVoice(); this.status("");
+    if (was) this.play(); else this.setPlaying(false);
+  }
+  save(now = false) {
+    store.set(`pos:${this.book.id}`, { i: this.i, t: Date.now() });
+    if (!now && Date.now() - this.lastSave < 15000) return;
+    this.lastSave = Date.now();
+    fetch(`/api/books/${this.book.id}/position`, { method: "PUT", keepalive: true, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sentence: this.i, total: this.n }) }).catch(() => {});
+  }
+  async wake() {   // keep the screen on while the text is being read
+    try {
+      if (this.playing && "wakeLock" in navigator && !this.lock) this.lock = await navigator.wakeLock.request("screen");
+      else if (!this.playing && this.lock) { this.lock.release(); this.lock = null; }
+    } catch { this.lock = null; }
+  }
+  media() {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.metadata = new MediaMetadata({ title: this.book.title, artist: this.book.author || "" });
+    const set = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch { /* unsupported action */ } };
+    set("play", () => this.play()); set("pause", () => this.pause());
+    set("previoustrack", () => this.chapter(-1)); set("nexttrack", () => this.chapter(1));
+    set("seekbackward", () => this.seek(this.i - 1)); set("seekforward", () => this.seek(this.i + 1));
+  }
+  idle(on) { this.el.reader.classList.toggle("idle", on && this.playing && this.el.menu.hidden); }
+  wakeUi() { this.idle(false); clearTimeout(this.idleT); this.idleT = setTimeout(() => this.idle(true), 2800); }
+  bind() {
+    const e = this.el;
+    e.play.onclick = () => this.toggle();
+    const touch = mobile || matchMedia("(hover: none)").matches;
+    e.reader.addEventListener("click", (ev) => { if (touch && e.reader.classList.contains("idle") && !ev.target.closest("#stage")) this.wakeUi(); });
+    e.speed.onclick = () => this.speed();
+    e.voice.onclick = (ev) => { ev.stopPropagation(); this.menu(); };
+    e.menu.onclick = (ev) => { const b = ev.target.closest("[data-v]"); if (b) this.chooseVoice(b.dataset.v); };
+    e.seek.oninput = () => {   // preview where the slider is
+      const i = +e.seek.value, s = this.sents[i];
+      e.seek.style.setProperty("--p", `${(100 * i) / Math.max(1, this.n - 1)}%`);
+      e.pct.textContent = `${Math.floor((100 * i) / Math.max(1, this.n))}%`;
+      if (s) e.chap.textContent = this.chapters[s.c]?.title || "";
+    };
+    e.seek.onchange = () => this.seek(+e.seek.value);
+    e.stage.onclick = () => { if (touch) { const hid = e.reader.classList.contains("idle"); this.idle(!hid); if (hid) this.wakeUi(); } else this.toggle(); };
+    this.onKey = (ev) => {
+      if (ev.target.closest && ev.target.closest("input,textarea")) { if (ev.key !== " ") return; }
+      if (ev.key === " " || ev.key === "k") { ev.preventDefault(); this.toggle(); }
+      else if (ev.key === "ArrowRight") { ev.preventDefault(); ev.shiftKey ? this.chapter(1) : this.seek(this.i + 1); }
+      else if (ev.key === "ArrowLeft") { ev.preventDefault(); ev.shiftKey ? this.chapter(-1) : this.seek(this.i - 1); }
+      else if (ev.key === "Escape") { if (!e.menu.hidden) e.menu.hidden = true; else location.hash = "#/"; }
+      else return;
+      this.wakeUi();
+    };
+    this.onMove = () => this.wakeUi();
+    this.onHide = () => { if (document.visibilityState === "hidden") this.save(true); else if (this.playing) this.wake(); };
+    this.onDoc = (ev) => { if (!e.menu.hidden && !ev.target.closest("#menu,#voice")) e.menu.hidden = true; };
+    addEventListener("keydown", this.onKey);
+    addEventListener("pointermove", this.onMove);
+    addEventListener("click", this.onDoc);
+    document.addEventListener("visibilitychange", this.onHide);
+    this.wakeUi();
+  }
+  close() {
+    this.save(true);
+    this.run++; this.playing = false;
+    this.natural?.destroy(); this.system?.stop();
+    if (this.lock) this.lock.release();
+    clearTimeout(this.idleT);
+    removeEventListener("keydown", this.onKey);
+    removeEventListener("pointermove", this.onMove);
+    removeEventListener("click", this.onDoc);
+    document.removeEventListener("visibilitychange", this.onHide);
+    if ("mediaSession" in navigator) for (const a of ["play", "pause", "previoustrack", "nexttrack", "seekbackward", "seekforward"]) { try { navigator.mediaSession.setActionHandler(a, null); } catch { /* */ } }
   }
 }
-function sourceHtml(ch, b) {
-  return `<div class="source">${(ch.pages || []).map((p) => `<span class="lab"><span class="ref">${b.ref_kind === "loc" ? "loc" : "p."} ${esc(p.label)}</span></span>${esc(p.text)}`).join("")}</div>`;
-}
-const qparam = (k) => new URLSearchParams(location.hash.split("?")[1] || "").get(k);
 
-// ------------------------------------------------------------------ tutor
-async function viewAsk() {
-  const b = current.book, chId = +qparam("ch") || null;
-  const hist = (await api(`/api/books/${b.id}/qa`)).reverse();
-  const opts = b.chapters.filter((c) => c.status !== "skipped").map((c) => `<option value="${c.id}" ${c.id === chId ? "selected" : ""}>${esc(c.title)}</option>`).join("");
-  main.innerHTML = `<div class="col"><h1>Ask the tutor</h1>
-    <p class="sub">${b.full_text ? "Answers come from passages of the book, with locations you can check." : "This book has no full text, so answers come from general knowledge and may be wrong."}</p>${KEY}
-    <div class="chat" id="chat">${hist.map(turn).join("") || `<p class="sub">Try: “What is the author's main argument in chapter 2?” or “Explain the habit loop simply.”</p>`}</div>
-    <form class="ask" id="askf"><textarea name="q" rows="2" required placeholder="Ask anything about the book"></textarea>
-      <div class="row">${b.full_text ? `<select name="ch" class="btn"><option value="">Whole book</option>${opts}</select>` : ""}
-      <label><input type="checkbox" name="simple"> Explain simply</label><button class="btn primary" style="margin-left:auto">Ask</button></div></form></div>`;
-  const f = $("#askf"), ta = f.q;
-  ta.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); f.requestSubmit(); } };
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    const q = ta.value.trim(); if (!q) return;
-    const chat = $("#chat"), btn = f.querySelector(".primary");
-    if (!hist.length) chat.innerHTML = "";
-    chat.insertAdjacentHTML("beforeend", `<div class="q">${esc(q)}</div><div class="a sub" id="wait">Reading the relevant passages…</div>`);
-    ta.value = ""; btn.disabled = true;
-    try {
-      const r = await api(`/api/books/${b.id}/ask`, { json: { question: q, chapter_id: f.ch && f.ch.value ? +f.ch.value : null, simple: f.simple.checked } });
-      $("#wait").outerHTML = answerHtml(r.answer, r.sources); hist.push(1);
-    } catch (err) { $("#wait").outerHTML = `<p class="err">${esc(err.message)}</p>`; }
-    btn.disabled = false; ta.focus(); window.scrollTo(0, document.body.scrollHeight);
-  };
-  window.scrollTo(0, document.body.scrollHeight);
-}
-const turn = (h) => `<div class="q">${esc(h.question)}</div>${answerHtml(h.answer, h.sources)}`;
-const answerHtml = (ans, src) => `<div class="a">${md(ans)}${(src || []).length ? `<details class="srcs"><summary>Passages used (${src.length})</summary>${src.map((s) => `<p><span class="ref">${esc(s.ref)}</span> ${esc(s.snippet)}…</p>`).join("")}</details>` : ""}</div>`;
-
-// ------------------------------------------------------------------ flashcards
-async function viewCards() {
-  const b = current.book, ch = qparam("ch");
-  const cards = await api(`/api/books/${b.id}/cards${ch ? "?chapter_id=" + ch : ""}`);
-  let i = 0;
-  const empty = (msg) => main.innerHTML = `<div class="col"><h1>Flashcards</h1><p class="sub">${msg}</p>
-    <p><a class="btn" href="/api/books/${b.id}/cards.csv">Export all cards for Anki (CSV)</a></p></div>`;
-  if (!cards.length) return empty(b.stats.cards_total ? "Nothing due right now. Cards come back when they are due for review." : "Cards are made when chapters are analysed. Analyse a chapter first.");
-  const show = (flipped) => {
-    if (i >= cards.length) return empty(`Done: ${cards.length} card${cards.length > 1 ? "s" : ""} reviewed. Well kept.`);
-    const c = cards[i];
-    main.innerHTML = `<div class="col"><h1>Flashcards</h1><p class="sub">${i + 1} of ${cards.length} due${c.chapter ? ", from " + esc(c.chapter) : ""}</p>
-      <div class="panel card"><div>${inline(c.front)}</div>${flipped ? `<div class="back">${inline(c.back)}${ref(c.ref)}</div>` : ""}</div>
-      ${flipped ? `<p class="sub">How well did you remember it?</p><div class="grades">${["Forgot", "Hard", "Good", "Easy"].map((l, g) => `<button class="btn ${g === 2 ? "primary" : ""}" data-g="${g}">${l}</button>`).join("")}</div>`
-        : `<button class="btn primary" id="flip" style="width:100%">Show answer</button>`}
-      <p class="sub" style="margin-top:18px">Keys: space to flip, 1–4 to grade.</p></div>`;
-    if (!flipped) { $("#flip").onclick = () => show(true); $("#flip").focus(); }
-    main.querySelectorAll("[data-g]").forEach((bt) => bt.onclick = () => grade(+bt.dataset.g));
-  };
-  const grade = async (g) => { try { await api(`/api/cards/${cards[i].id}/review`, { json: { grade: g } }); i++; show(false); } catch (e) { toast(e.message); } };
-  document.onkeydown = (e) => {
-    if (!location.hash.includes("/cards") || e.target.matches("input,textarea")) return;
-    if (e.key === " " && $("#flip")) { e.preventDefault(); show(true); }
-    if (["1", "2", "3", "4"].includes(e.key) && $("[data-g]")) grade(+e.key - 1);
-  };
-  show(false);
-}
-
-// ------------------------------------------------------------------ quiz
-async function viewQuiz() {
-  const b = current.book, ch = qparam("ch");
-  const qs = await api(`/api/books/${b.id}/quiz?n=8${ch ? "&chapter_id=" + ch : ""}`);
-  const title = ch ? `Quiz: ${esc((b.chapters.find((c) => c.id === +ch) || {}).title || "")}` : "Quiz on the whole book";
-  if (!qs.length) { main.innerHTML = `<div class="col"><h1>Quiz</h1><p class="sub">Questions are written when chapters are analysed. Analyse a chapter first.</p></div>`; return; }
-  let i = 0, score = 0;
-  const show = () => {
-    if (i >= qs.length) {
-      main.innerHTML = `<div class="col"><h1>${title}</h1><div class="thesis">You got ${score} of ${qs.length} right.</div>
-        <p class="sub">Questions you missed come first next time.</p><div class="row"><button class="btn primary" id="again">New round</button><a class="btn" href="#/book/${b.id}">See progress</a></div></div>`;
-      $("#again").onclick = () => route(); return;
-    }
-    const q = qs[i];
-    main.innerHTML = `<div class="col"><h1>${title}</h1><p class="sub">Question ${i + 1} of ${qs.length}${q.chapter ? ", " + esc(q.chapter) : ""}${q.kind ? " — " + esc(q.kind) : ""}</p>
-      <div class="panel"><div class="prose" style="margin-bottom:6px"><b>${inline(q.question)}</b></div>
-      ${q.options.map((o, k) => `<button class="btn opt" data-o="${k}">${inline(o)}</button>`).join("")}<div id="fb"></div></div></div>`;
-    main.querySelectorAll("[data-o]").forEach((bt) => bt.onclick = async () => {
-      main.querySelectorAll("[data-o]").forEach((x) => x.disabled = true);
-      try {
-        const r = await api(`/api/questions/${q.id}/answer`, { json: { choice: +bt.dataset.o } });
-        if (r.correct) score++;
-        main.querySelector(`[data-o="${r.answer}"]`).classList.add("right");
-        if (!r.correct) bt.classList.add("wrong");
-        $("#fb").innerHTML = `<p><b class="${r.correct ? "" : "err"}">${r.correct ? "Correct." : "Not quite."}</b> ${inline(r.explanation)}${ref(r.ref)}</p>
-          <p class="sub">Chapter understanding now ${Math.round(r.mastery * 100)}%.</p><button class="btn primary" id="next">${i + 1 < qs.length ? "Next question" : "See score"}</button>`;
-        $("#next").onclick = () => { i++; show(); }; $("#next").focus();
-      } catch (e) { toast(e.message); }
-    });
-  };
-  show();
-}
-
-// ------------------------------------------------------------------ concepts + notes
-async function viewConcepts() {
-  const b = current.book, ov = b.overview || {};
-  const done = b.chapters.filter((c) => c.status === "done");
-  const chs = await Promise.all(done.map((c) => api(`/api/chapters/${c.id}`)));
-  const byTerm = {};
-  chs.forEach((ch) => (ch.analysis.concepts || []).forEach((c) => {
-    const k = String(c.term || "").toLowerCase().trim(); if (!k) return;
-    (byTerm[k] = byTerm[k] || { term: c.term, uses: [] }).uses.push({ ch: ch.title, def: c.definition, ref: c.ref });
-  }));
-  const shared = Object.values(byTerm).sort((x, y) => y.uses.length - x.uses.length);
-  main.innerHTML = `<div class="col"><h1>Concept connections</h1><p class="sub">How the book's ideas link across chapters.</p>
-    ${(ov.connections || []).length ? `<h2>Links between chapters and ideas</h2><ul class="items">${ov.connections.map((c) => `<li><div class="h">${esc(c.from)} ↔ ${esc(c.to)}</div><div class="b">${inline(c.relationship)}</div></li>`).join("")}</ul>`
-      : `<p class="sub">Links between chapters appear once the book overview is written.</p>`}
-    <h2>Concepts by chapter</h2>${shared.length ? `<ul class="items">${shared.map((t) => `<li><div class="h">${esc(t.term)}${t.uses.length > 1 ? ` <span class="kind">in ${t.uses.length} chapters</span>` : ""}</div>
-      ${t.uses.map((u) => `<div class="b">${inline(u.def)}${ref(u.ref)} <span class="kind">${esc(u.ch)}</span></div>`).join("")}</li>`).join("")}</ul>` : `<p class="sub">Analyse chapters to collect their concepts here.</p>`}</div>`;
-}
-async function viewNotes() {
-  const b = current.book, text = await api(`/api/books/${b.id}/notes.md`);
-  main.innerHTML = `<div class="col"><div class="row" style="justify-content:space-between"><h1>Revision notes</h1>
-    <div class="row"><button class="btn" id="copy">Copy</button><a class="btn" download="${esc(b.title)} notes.md" href="/api/books/${b.id}/notes.md">Download .md</a></div></div>
-    <p class="sub">Condensed from the chapter analyses: concepts, arguments, evidence and takeaways, with locations.</p>${KEY}
-    <div class="prose">${md(text.replace(/_\[(explicit|implied),?\s*([^\]]*)\]_/g, (m, k, r) => (k === "implied" ? "[Implied]" : "[Book]") + (r ? ` (${r})` : "")))}</div></div>`;
-  $("#copy").onclick = () => navigator.clipboard.writeText(text).then(() => toast("Notes copied"));
-}
-
-// ------------------------------------------------------------------ settings
-const PROVIDERS = [
-  ["gemini", "Google Gemini", "Free tier. Get a key at aistudio.google.com → Get API key. Free-tier prompts may be used by Google for training.", "https://aistudio.google.com/apikey"],
-  ["anthropic", "Anthropic Claude", "Paid, very cheap with Haiku. Key from console.anthropic.com.", "https://console.anthropic.com/settings/keys"],
-  ["openai", "OpenAI", "Paid per use; a ChatGPT subscription does not include it. Key from platform.openai.com.", "https://platform.openai.com/api-keys"],
-  ["ollama", "Ollama (local)", "Free and private, runs on your computer. Needs Ollama installed and a model pulled; slow without a good GPU.", "https://ollama.com"],
-];
-async function viewSettings() {
-  side.innerHTML = `<h2>Settings</h2><p class="by">Your key is saved in this site\u2019s own database, behind the site password.</p><div class="grp"><a href="#/">← All books</a></div>`;
-  const st = await api("/api/settings");
-  main.innerHTML = `<div class="col"><h1>AI model</h1><p class="sub">Choose a provider, paste your API key and save. It takes effect immediately.</p>
-    <form id="setf" class="panel">${PROVIDERS.map(([id, name, note, url]) => `<label class="choice"><input type="radio" name="preset" value="${id}" ${st.preset === id ? "checked" : ""}>
-      <span><b>${name}</b><br><span class="sub" style="margin:0">${esc(note)} <a href="${url}" target="_blank" rel="noopener">Open</a></span></span></label>`).join("")}
-      <div class="field" id="keyf"><label for="key">API key</label><input type="password" id="key" name="api_key" autocomplete="off" placeholder="${st.key_set ? "Saved (" + esc(st.key_hint) + "). Paste a new one to replace it" : "Paste your key here"}"></div>
-      <div class="field"><label for="mdl">Model <span class="sub">(leave empty for the default)</span></label><input type="text" id="mdl" name="model" value="${esc(st.model)}"></div>
-      <button class="btn primary">Save</button> <span id="setmsg" class="sub"></span></form></div>`;
-  const f = $("#setf");
-  const sync = () => { const p = f.preset.value; $("#keyf").hidden = p === "ollama"; $("#mdl").placeholder = st.defaults[p] || ""; };
-  f.onchange = sync; sync();
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    try {
-      const r = await api("/api/settings", { json: { preset: f.preset.value, api_key: f.api_key.value, model: f.model.value } });
-      f.api_key.value = ""; await loadStatus();
-      $("#setmsg").textContent = `Saved. Now using ${r.llm.model}.`; $("#setmsg").className = "sub";
-      toast("Settings saved");
-    } catch (err) { $("#setmsg").textContent = err.message; $("#setmsg").className = "err"; }
-  };
-}
-
-// ------------------------------------------------------------------ theme: system → light → dark
-const THEMES = ["system", "light", "dark"], THEME_LABEL = { system: "Theme: auto", light: "Theme: light", dark: "Theme: dark" };
-function applyTheme(t) {
-  if (t === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
-  const b = $("#theme"); b.textContent = THEME_LABEL[t];
-  b.setAttribute("aria-label", `${THEME_LABEL[t]}. Click to change`);
-  try { if (t === "system") localStorage.removeItem("theme"); else localStorage.setItem("theme", t); } catch { /* storage blocked */ }
-}
-let theme = document.documentElement.dataset.theme || "system";
-applyTheme(theme);
-$("#theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % 3]; applyTheme(theme); };
-
-loadStatus().then(route);
+route();

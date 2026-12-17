@@ -20,7 +20,7 @@ from . import config
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL,            -- pdf | text | gutenberg | metadata
+  source TEXT NOT NULL,            -- pdf | epub | text
   sha256 TEXT UNIQUE, full_text INTEGER NOT NULL DEFAULT 1,
   ref_kind TEXT NOT NULL DEFAULT 'p.',  -- how locations are cited: 'p.' for PDF pages, 'loc' for text
   meta TEXT NOT NULL DEFAULT '{}', overview TEXT, added DOUBLE PRECISION NOT NULL
@@ -32,40 +32,17 @@ CREATE TABLE IF NOT EXISTS pages (
 CREATE TABLE IF NOT EXISTS chapters (
   id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, ord INTEGER NOT NULL, title TEXT NOT NULL,
   first_idx INTEGER NOT NULL, last_idx INTEGER NOT NULL, n_words INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'pending',   -- pending | done | skipped | error
-  error TEXT, analysis TEXT
+  status TEXT NOT NULL DEFAULT 'ok',   -- ok | matter (contents, index...: not narrated first)
+  error TEXT, analysis TEXT   -- unused, kept so older databases still match
 );
-CREATE TABLE IF NOT EXISTS qa (
-  id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, chapter_id INTEGER, question TEXT NOT NULL,
-  answer TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', ts DOUBLE PRECISION NOT NULL
+CREATE TABLE IF NOT EXISTS positions (
+  book_id INTEGER PRIMARY KEY, sentence INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+  updated DOUBLE PRECISION NOT NULL
 );
-CREATE TABLE IF NOT EXISTS cards (
-  id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, chapter_id INTEGER, front TEXT NOT NULL,
-  back TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', ease DOUBLE PRECISION NOT NULL DEFAULT 2.5,
-  interval DOUBLE PRECISION NOT NULL DEFAULT 0, reps INTEGER NOT NULL DEFAULT 0,
-  due DOUBLE PRECISION NOT NULL, lapses INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS questions (
-  id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, chapter_id INTEGER, question TEXT NOT NULL,
-  options TEXT NOT NULL, answer INTEGER NOT NULL, explanation TEXT NOT NULL DEFAULT '',
-  ref TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'recall'
-);
-CREATE TABLE IF NOT EXISTS attempts (
-  id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL, book_id INTEGER NOT NULL,
-  chapter_id INTEGER, correct INTEGER NOT NULL, ts DOUBLE PRECISION NOT NULL
-);
-CREATE TABLE IF NOT EXISTS mastery (
-  chapter_id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, p_known DOUBLE PRECISION NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0, correct INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_ch_book ON chapters(book_id, ord);
-CREATE INDEX IF NOT EXISTS ix_cards_due ON cards(book_id, due);
-CREATE INDEX IF NOT EXISTS ix_q_ch ON questions(book_id, chapter_id);
-CREATE INDEX IF NOT EXISTS ix_att_q ON attempts(question_id, ts);
 """
 
-ID_TABLES = {"books", "chapters", "qa", "cards", "questions", "attempts"}
+ID_TABLES = {"books", "chapters"}
 _lock = threading.RLock()
 _ready = False
 
@@ -224,7 +201,7 @@ def loads(s: str | None, default=None):
 
 
 def delete_book(con, book_id: int) -> None:
-    for table in ("pages", "chapters", "qa", "cards", "questions", "attempts", "mastery"):
+    for table in ("pages", "chapters", "positions"):
         con.execute(f"DELETE FROM {table} WHERE book_id=?", (book_id,))
     con.execute("DELETE FROM books WHERE id=?", (book_id,))
     con.commit()
