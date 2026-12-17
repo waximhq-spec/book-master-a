@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.content.pm.PackageInfo;
 import android.webkit.HttpAuthHandler;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -25,6 +26,8 @@ import android.widget.EditText;
 /** Book Master as an app: the live site in a full-screen WebView, plus what a browser tab cannot do. */
 public class MainActivity extends Activity {
     static final String SITE = "https://book-master-a.vercel.app/";
+    static final String APK_URL = "https://github.com/waximhq-spec/book-master-a/releases/download/apk-latest/BookMaster.apk";
+    static final String RELEASE_API = "https://api.github.com/repos/waximhq-spec/book-master-a/releases/tags/apk-latest";
     private static final int PICK = 7;
 
     private WebView web;
@@ -89,6 +92,41 @@ public class MainActivity extends Activity {
 
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         if (state != null) web.restoreState(state); else web.loadUrl(SITE);
+        checkForUpdate();
+    }
+
+    /** Once a day at most: ask GitHub for the newest build number and offer the download when it is newer. */
+    private void checkForUpdate() {
+        long now = System.currentTimeMillis();
+        if (now - prefs.getLong("checked", 0) < 6 * 60 * 60 * 1000L) return;
+        prefs.edit().putLong("checked", now).apply();
+        new Thread(() -> {
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(RELEASE_API).openConnection();
+                c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                java.io.InputStream in = c.getInputStream();
+                String body = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                in.close();
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("build (\\d+)").matcher(new org.json.JSONObject(body).optString("body"));
+                if (!m.find()) return;
+                int latest = Integer.parseInt(m.group(1));
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                if (latest > pi.versionCode) runOnUiThread(() -> offerUpdate());
+            } catch (Exception ignored) { /* offline or rate limited: try again next time */ }
+        }).start();
+    }
+
+    private void offerUpdate() {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Update available")
+                .setMessage("A new version of the Book Master app is ready. The books and your place are kept.")
+                .setPositiveButton("Update", (d, w) -> {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(APK_URL))); } catch (Exception ignored) { }
+                })
+                .setNegativeButton("Later", null)
+                .show();
     }
 
     private void askPassword(HttpAuthHandler h, boolean wrong) {

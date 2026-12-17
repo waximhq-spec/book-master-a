@@ -7,10 +7,24 @@ android {
         applicationId 'app.bookmaster.reader'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode (project.findProperty('vc') ?: '1').toInteger()
+        versionName "1.${project.findProperty('vc') ?: '0'}"
     }
-    buildTypes { release { minifyEnabled false } }
+    signingConfigs {
+        // The same key on every build, so a new APK installs over the old one. Set by the build workflow.
+        if (System.getenv('KEYSTORE_FILE')) {
+            ci {
+                storeFile file(System.getenv('KEYSTORE_FILE'))
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias 'bookmaster'
+                keyPassword System.getenv('KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        debug { if (System.getenv('KEYSTORE_FILE')) signingConfig signingConfigs.ci }
+        release { minifyEnabled false }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

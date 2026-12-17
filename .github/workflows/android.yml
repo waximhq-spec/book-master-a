@@ -15,8 +15,18 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
+      - name: Signing key (the same on every build, so updates install over the old app)
+        env: { KEYSTORE_B64: "${{ secrets.ANDROID_KEYSTORE_B64 }}" }
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/bm.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/bm.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+          else
+            echo "No signing key set: this build cannot update an installed copy."
+          fi
       - name: Build
-        run: gradle -p android assembleDebug --no-daemon
+        run: gradle -p android assembleDebug --no-daemon -Pvc=${{ github.run_number }}
       - name: Name the file
         run: cp android/app/build/outputs/apk/debug/app-debug.apk BookMaster.apk
       - uses: actions/upload-artifact@v4
@@ -26,3 +36,4 @@ jobs:
         run: |
           gh release view apk-latest >/dev/null 2>&1 || gh release create apk-latest --title "Book Master for Android" --notes "Latest Android app. Open this page on your phone and download BookMaster.apk." --latest=false
           gh release upload apk-latest BookMaster.apk --clobber
+          gh release edit apk-latest --notes "build ${{ github.run_number }}"
